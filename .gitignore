@@ -1,6 +1,13 @@
 __pycache__/
 *.py[cod]
 *$py.class
+.venv/
+venv/
+.deps-ready
+*.sqlite
+*.db
+civit_image_downloader_log_*.txt
+civitai_gui_settings.json
 downloads/
 .serena/
 .env

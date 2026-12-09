@@ -18,7 +18,24 @@ REPO_DIR = APP_DIR / "CivitAI_Image_grabber_upstream"
 DOWNLOADER = REPO_DIR / "civit_image_downloader.py"
 ZIPPER = APP_DIR / "zip_downloads.py"
 PYTHON = REPO_DIR / ".venv" / "Scripts" / "python.exe"
-SETTINGS = APP_DIR / "civitai_gui_settings.json"
+
+
+def _resolve_settings_path() -> Path:
+    """Resolve user settings path in LocalAppData, migrating from legacy APP_DIR if needed."""
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if not local_app_data:
+        return APP_DIR / "civitai_gui_settings.json"
+    target_dir = Path(local_app_data) / "ParserPNGCitivAiRed"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target = target_dir / "civitai_gui_settings.json"
+    legacy = APP_DIR / "civitai_gui_settings.json"
+    if not target.exists() and legacy.exists():
+        import shutil
+        shutil.copy2(legacy, target)
+    return target
+
+
+SETTINGS = _resolve_settings_path()
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".avif"}
 
 

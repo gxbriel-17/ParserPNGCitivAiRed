@@ -21,15 +21,25 @@ if not exist "%VENV_PY%" (
   )
 )
 
-if not exist "%REPO_DIR%\.deps-ready" (
+set "LOCK_FILE=%REPO_DIR%\requirements.lock.txt"
+set "REQ_HASH="
+for /f "skip=1 delims=" %%H in ('certutil -hashfile "%LOCK_FILE%" SHA256 ^| findstr /v "CertUtil"') do (
+  if not defined REQ_HASH set "REQ_HASH=%%H"
+)
+set "CUR_HASH="
+if exist "%REPO_DIR%\.deps-ready" (
+  set /p CUR_HASH=<"%REPO_DIR%\.deps-ready"
+)
+
+if not "%REQ_HASH%"=="%CUR_HASH%" (
   echo Installing downloader dependencies...
-  "%VENV_PY%" -m pip install -r "%REPO_DIR%\requirements.txt"
+  "%VENV_PY%" -m pip install -r "%LOCK_FILE%"
   if errorlevel 1 (
     echo Dependency installation failed.
     pause
     exit /b 1
   )
-  echo ok>"%REPO_DIR%\.deps-ready"
+  >"%REPO_DIR%\.deps-ready" echo %REQ_HASH%
 )
 
 if exist "%REPO_DIR%\.venv\Scripts\pythonw.exe" (
