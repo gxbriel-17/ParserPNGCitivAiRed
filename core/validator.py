@@ -1,0 +1,45 @@
+from __future__ import annotations
+
+import hashlib
+import os
+from pathlib import Path
+
+
+def detect_image_format(header: bytes) -> str | None:
+    """Detect image format from file magic bytes."""
+    if len(header) >= 8 and header[:8] == b"\x89PNG\r\n\x1a\n":
+        return "png"
+    if len(header) >= 3 and header[:3] == b"\xff\xd8\xff":
+        return "jpeg"
+    if len(header) >= 12 and header[:4] == b"RIFF" and header[8:12] == b"WEBP":
+        return "webp"
+    if len(header) >= 12 and header[4:8] == b"ftyp" and header[8:12] in (b"avif", b"avis"):
+        return "avif"
+    return None
+
+
+def validate_image_file(path: Path) -> tuple[bool, str]:
+    """Validate that a downloaded file is non-empty and has valid image magic bytes."""
+    if not path.is_file():
+        return False, "file_missing"
+    size = path.stat().st_size
+    if size <= 0:
+        return False, "empty_file"
+    with path.open("rb") as f:
+        header = f.read(16)
+    fmt = detect_image_format(header)
+    if fmt is None:
+        return False, "invalid_magic_bytes"
+    return True, fmt
+
+
+def atomic_write_bytes(target: Path, data: bytes) -> str:
+    """Atomically write bytes to target via temp file + os.replace and return SHA-256."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.with_suffix(target.suffix + ".tmp")
+    with tmp_path.open("wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp_path, target)
+    return hashlib.sha256(data).hexdigest()
