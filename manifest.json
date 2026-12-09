@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "Civitai Gallery PNG Saver",
+  "version": "1.4.0",
+  "description": "Collects gallery images while scrolling a Civitai model page and saves originals as a batch.",
+  "permissions": ["downloads", "activeTab", "storage", "alarms"],
+  "host_permissions": ["https://civitai.red/*", "https://*.civitai.red/*", "https://image.civitai.com/*", "https://civitai.com/*", "https://*.civitai.com/*", "https://api.civitai.com/*"],
+  "action": { "default_popup": "popup.html", "default_title": "Civitai PNG Saver" },
+  "background": { "service_worker": "background.js" },
+  "content_scripts": [{
+    "matches": ["https://civitai.red/*", "https://*.civitai.red/*", "https://civitai.com/*", "https://*.civitai.com/*"],
+    "js": ["content.js"],
+    "run_at": "document_idle"
+  }]
+}
