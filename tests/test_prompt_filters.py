@@ -2,6 +2,7 @@
 import ast
 import re
 import unittest
+from typing import List
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -16,6 +17,7 @@ def load_filter_functions():
     namespace = {
         "re": re,
         "Dict": dict,
+        "List": List,
         "Any": object,
         "extract_image_meta": lambda item: item.get("meta") or {},
         "DEFAULT_PROMPT_BLOCKLIST": ("furry", "anthro", "kemono"),
