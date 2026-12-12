@@ -57,7 +57,7 @@ class PromptFilterTests(unittest.TestCase):
         self.assertTrue(self.check_item("furryish wallpaper"))
 
     def test_negative_prompt_does_not_trigger_blacklist(self):
-        self.assertTrue(self.check_item("portrait of a woman\\nNegative prompt: furry, anthro"))
+        self.assertTrue(self.check_item("portrait of a woman" + chr(10) + "Negative prompt: furry, anthro"))
 
     def test_custom_exclusion_matches_whole_terms(self):
         self.assertFalse(self.check_item("portrait, low_res", exclude_words="low-res"))
