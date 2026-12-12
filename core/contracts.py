@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from dataclasses import asdict, dataclass, field
 from typing import Tuple
 
@@ -69,6 +70,7 @@ class JobSpec:
         return {
             "schema_version": self.schema_version,
             "source": self.source.strip().lower(),
+            "output_dir": os.path.normcase(os.path.abspath(os.path.expanduser(self.output_dir))),
             "model_id": self.model_id,
             "version_id": self.version_id,
             "username": self.username,
