@@ -1652,7 +1652,7 @@ class CivitaiDownloader:
             prompt_lower = prompt_text.lower()
             if include_raw.strip():
                 inc_words = [w.strip().lower() for w in include_raw.split(",") if w.strip()]
-                if inc_words and not all(w in prompt_lower for w in inc_words):
+                if inc_words and not all(_prompt_contains_any_term(prompt_lower, (w,)) for w in inc_words):
                     return False
             exclude_terms = [w.strip() for w in exclude_raw.split(",") if w.strip()]
             if exclude_terms and _prompt_contains_any_term(prompt_lower, exclude_terms):
