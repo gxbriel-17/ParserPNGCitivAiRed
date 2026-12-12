@@ -19,6 +19,25 @@ class TestContracts(unittest.TestCase):
         j2 = JobSpec(source="civitai", output_dir="./downloads", model_id="4982", filter_policy=FilterPolicy(min_width=512))
         self.assertNotEqual(j1.canonical_hash(), j2.canonical_hash())
 
+    def test_output_directory_changes_job_identity(self):
+        first = JobSpec(source="civitai", output_dir="./images-a")
+        second = JobSpec(source="civitai", output_dir="./images-b")
+        self.assertNotEqual(first.canonical_hash(), second.canonical_hash())
+
+    def test_equivalent_output_paths_share_identity(self):
+        first = JobSpec(source="civitai", output_dir="./images/../images")
+        second = JobSpec(source="civitai", output_dir="./images")
+        self.assertEqual(first.canonical_hash(), second.canonical_hash())
+
+    def test_checkpoint_rejects_different_output_directory(self):
+        first = JobSpec(source="civitai", output_dir="./images-a")
+        second = JobSpec(source="civitai", output_dir="./images-b")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "checkpoint.json"
+            CheckpointState.for_job(first).save(path)
+            with self.assertRaises(JobMismatchError):
+                CheckpointState.load(path, second)
+
     def test_invalid_filter_policy_raises(self):
         with self.assertRaises(ValueError):
             FilterPolicy(browsing_levels=())
