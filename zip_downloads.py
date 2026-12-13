@@ -1,39 +1,107 @@
+from __future__ import annotations
+
+import argparse
+from contextlib import closing
+import hashlib
+import json
+import sqlite3
+import sys
 from pathlib import Path
 from zipfile import ZIP_STORED, ZipFile
-import sys
+
+from core.validator import validate_image_file
 
 
-IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".avif"}
+def _emit_progress(packed: int, total: int) -> None:
+    print("GUI_EVENT " + json.dumps({"version": 1, "type": "zip-progress", "packed": packed, "total": total}), flush=True)
 
 
-def main() -> int:
-    if len(sys.argv) != 3:
-        print("Usage: zip_downloads.py <image-folder> <zip-path>")
-        return 2
+def _tracked_images(database: Path, target_type: str, target_id: str, quality: str) -> list[tuple[str, Path]]:
+    if not database.is_file():
+        raise FileNotFoundError(f"Tracking database not found: {database}")
+    with closing(sqlite3.connect(f"file:{database.resolve().as_posix()}?mode=ro", uri=True)) as connection:
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(tracked_images)")}
+        required = {"image_id", "quality", "path", "target_type", "target_value"}
+        if not required.issubset(columns):
+            raise RuntimeError("Tracking database has no supported target-aware manifest columns.")
+        rows = connection.execute(
+            "SELECT image_id, path FROM tracked_images WHERE target_type = ? AND target_value = ? AND quality = ? ORDER BY image_id, path",
+            (target_type, target_id, quality),
+        ).fetchall()
+    return [(str(image_id), Path(path)) for image_id, path in rows]
 
-    source = Path(sys.argv[1])
-    destination = Path(sys.argv[2])
-    images = sorted(
-        (path for path in source.rglob("*") if path.is_file() and path.suffix.lower() in IMAGE_EXTENSIONS),
-        key=lambda path: path.relative_to(source).as_posix().lower(),
-    )
-    if not images:
-        print(f"No image files found in: {source}")
-        return 1
 
+def create_manifest_zip(source: Path, destination: Path, database: Path, target_type: str, target_id: str, quality: str) -> int:
+    source = source.resolve()
+    rows = _tracked_images(database, target_type, target_id, quality)
+    if not rows:
+        raise RuntimeError("No tracked image records match this model/version and quality.")
+
+    selected: dict[Path, dict[str, str]] = {}
+    for image_id, stored_path in rows:
+        path = stored_path.resolve()
+        try:
+            relative = path.relative_to(source)
+        except ValueError as exc:
+            raise RuntimeError(f"Tracked image {image_id} is outside the selected output folder: {path}") from exc
+        valid, detected_format = validate_image_file(path)
+        if not valid:
+            raise RuntimeError(f"Tracked image {image_id} failed validation ({detected_format}): {path}")
+        digest = hashlib.sha256()
+        with path.open("rb") as image_file:
+            for block in iter(lambda: image_file.read(1024 * 1024), b""):
+                digest.update(block)
+        record = {
+            "image_id": image_id,
+            "path": relative.as_posix(),
+            "sha256": digest.hexdigest(),
+            "format": detected_format,
+        }
+        previous = selected.get(path)
+        if previous is None:
+            selected[path] = record
+        elif previous["image_id"] != image_id:
+            raise RuntimeError(f"Multiple image IDs point to the same file: {path}")
+
+    entries = sorted(selected.items(), key=lambda pair: pair[1]["path"].casefold())
+    archive_manifest = {
+        "schema_version": 1,
+        "source": "civitai",
+        "target_type": target_type,
+        "target_id": target_id,
+        "quality": quality,
+        "images": [record for _, record in entries],
+    }
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = destination.with_name(destination.name + ".partial")
     try:
         with ZipFile(temporary, "w", compression=ZIP_STORED, allowZip64=True) as archive:
-            for index, image in enumerate(images, start=1):
-                archive.write(image, arcname=image.relative_to(source).as_posix())
-                if index % 250 == 0 or index == len(images):
-                    print(f"Packed {index}/{len(images)} images")
+            for index, (path, record) in enumerate(entries, start=1):
+                archive.write(path, arcname=record["path"])
+                if index % 100 == 0 or index == len(entries):
+                    _emit_progress(index, len(entries))
+            archive.writestr("manifest.json", json.dumps(archive_manifest, ensure_ascii=False, indent=2, sort_keys=True))
         temporary.replace(destination)
     finally:
         temporary.unlink(missing_ok=True)
+    print(f"Created {destination} ({len(entries)} validated tracked images)")
+    return len(entries)
 
-    print(f"Created {destination} ({len(images)} images)")
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Create a ZIP from validated files in the Civitai tracking manifest.")
+    parser.add_argument("source", type=Path)
+    parser.add_argument("destination", type=Path)
+    parser.add_argument("--database", required=True, type=Path)
+    parser.add_argument("--target-type", choices=("model", "modelVersion"), required=True)
+    parser.add_argument("--target-id", required=True)
+    parser.add_argument("--quality", choices=("HD", "SD"), required=True)
+    args = parser.parse_args()
+    try:
+        create_manifest_zip(args.source, args.destination, args.database, args.target_type, args.target_id, args.quality)
+    except Exception as error:
+        print(f"ZIP failed: {error}", file=sys.stderr)
+        return 1
     return 0
 
 

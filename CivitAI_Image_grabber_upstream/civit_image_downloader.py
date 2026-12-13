@@ -11,14 +11,21 @@ import shutil
 import filecmp
 import re
 from datetime import datetime
+from pathlib import Path
 import logging
 import csv
 import sqlite3
+import unicodedata
 from asyncio import Lock, Semaphore
 import argparse
 from email.utils import parsedate_to_datetime
 from urllib.parse import quote, urlencode, urlparse
 from typing import Optional, Tuple, List, Dict, Any, AsyncGenerator
+
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+from core.validator import validate_image_file, validate_video_file
 
 # Color Code
 RED = "\033[91m"
@@ -48,6 +55,11 @@ except ImportError:
 # ===================
 # --- Constants ---
 # ===================
+def _emit_gui_event(event_type: str, **payload: Any) -> None:
+    """Write a versioned machine-readable event for the desktop GUI adapter."""
+    print("GUI_EVENT " + json.dumps({"version": 1, "type": event_type, **payload}, ensure_ascii=False), flush=True)
+
+
 BASE_API_URL: str = "https://civitai.com/api/v1/images"
 MODELS_API_URL: str = "https://civitai.com/api/v1/models"
 CIVITAI_WEB_URL: str = "https://civitai.red"
@@ -119,13 +131,15 @@ DEFAULT_PROMPT_BLOCKLIST: Tuple[str, ...] = (
 
 def _prompt_contains_any_term(prompt: str, terms: List[str]) -> bool:
     """Match whole prompt terms/phrases without false positives inside other words."""
-    normalized_prompt = re.sub(r"[_-]+", " ", str(prompt or "").lower())
+    normalized_prompt = re.sub(r"[_-]+", " ", unicodedata.normalize("NFKC", str(prompt or "")).casefold())
     for term in terms:
-        normalized_term = re.sub(r"[_-]+", " ", str(term or "").strip().lower())
+        normalized_term = re.sub(r"[_-]+", " ", unicodedata.normalize("NFKC", str(term or "")).strip().casefold())
         words = [word for word in normalized_term.split() if word]
         if not words:
             continue
-        pattern = r"(?<!\w)" + r"[\W_]+".join(re.escape(word) for word in words) + r"(?!\w)"
+        # A leading count is part of common tags like 1girl/2boys, so allow a
+        # numeric prefix while still rejecting matches inside ordinary words.
+        pattern = r"(?:(?<!\w)|(?<=\d))" + r"[\W_]+".join(re.escape(word) for word in words) + r"(?!\w)"
         if re.search(pattern, normalized_prompt):
             return True
     return False
@@ -304,6 +318,8 @@ def detect_extension(data: bytes) -> Optional[str]:
     if data.startswith(b'\x89PNG\r\n\x1a\n'): return ".png"
     if data.startswith(b'\xff\xd8\xff'): return ".jpeg"
     if data.startswith(b'RIFF') and data[8:12] == b'WEBP': return ".webp"
+    if len(data) >= 12 and data[4:8] == b'ftyp' and data[8:12] in (b'avif', b'avis'): return ".avif"
+    if data.startswith((b'GIF87a', b'GIF89a')): return ".gif"
     if len(data) >= 8 and data[4:8] == b'ftyp': return ".mp4"
     if data.startswith(b'\x1A\x45\xDF\xA3'): return ".webm"
     return None
@@ -1132,6 +1148,7 @@ class CivitaiDownloader:
              if target_url == image_url: target_url += ('&' if '?' in target_url else '?') + "original=true"
              self.logger.debug(f"HD URL: {target_url}")
         final_image_path = None
+        part_path = None
 
         try:
             async with self.semaphore:
@@ -1144,12 +1161,27 @@ class CivitaiDownloader:
                     # Extension Detection
                     total_size = int(response.headers.get('content-length', 0))
                     content_type = response.headers.get("Content-Type", "").split(";")[0].strip().lower()
-                    mapping = { "image/png": ".png", "image/jpeg": ".jpeg", "image/jpg": ".jpeg", "image/webp": ".webp", "video/mp4": ".mp4", "video/webm": ".webm" }
+                    mapping = { "image/png": ".png", "image/jpeg": ".jpeg", "image/jpg": ".jpeg", "image/webp": ".webp", "image/avif": ".avif", "image/gif": ".gif", "video/mp4": ".mp4", "video/webm": ".webm" }
                     file_extension = mapping.get(content_type)
                     byte_iter = response.aiter_bytes()
-                    first_chunk = await anext(byte_iter, None)
-                    if first_chunk is None: return False, None, "Downloaded empty file"
-                    if file_extension is None: file_extension = detect_extension(first_chunk)
+                    first_chunks = []
+                    header = b""
+                    while len(header) < 16:
+                        chunk = await anext(byte_iter, None)
+                        if chunk is None:
+                            break
+                        first_chunks.append(chunk)
+                        header += chunk
+                    if not header: return False, None, "Downloaded empty file"
+                    detected_extension = detect_extension(header)
+                    if not is_video:
+                        if detected_extension not in {".png", ".jpeg", ".webp", ".avif", ".gif"}:
+                            return False, None, "Response is not a recognized image format"
+                        if file_extension != detected_extension:
+                            self.logger.warning(f"Image MIME/extension did not match bytes for image {image_id}; using detected {detected_extension}")
+                        file_extension = detected_extension
+                    elif file_extension is None:
+                        file_extension = detected_extension
                     if file_extension is None:
                         # URL-based fallback for videos (e.g. URL ends with .mp4)
                         url_lower = target_url.lower().split('?')[0]
@@ -1170,13 +1202,14 @@ class CivitaiDownloader:
                     final_dir = os.path.dirname(final_image_path)
                     if not final_dir: return False, None, "Invalid final path structure"
 
-                    # File Writing
+                    # Write to a same-volume temporary file, validate it, then expose it atomically.
+                    part_path = final_image_path + ".part"
                     progress_bar = tqdm(total=total_size, unit='B', unit_scale=True, desc=f"DL {os.path.basename(final_image_path)}", leave=False, dynamic_ncols=True)
                     downloaded_size = 0
                     try:
                         os.makedirs(final_dir, exist_ok=True)
-                        async with aiofiles.open(final_image_path, "wb") as file:
-                             if first_chunk:
+                        async with aiofiles.open(part_path, "wb") as file:
+                             for first_chunk in first_chunks:
                                  await file.write(first_chunk)
                                  progress_bar.update(len(first_chunk)); downloaded_size += len(first_chunk)
                              async for chunk in byte_iter:
@@ -1185,10 +1218,18 @@ class CivitaiDownloader:
                     finally: progress_bar.close()
 
                     # Final Checks
-                    if total_size != 0 and downloaded_size < total_size:
-                         try: os.remove(final_image_path); 
+                    if total_size != 0 and downloaded_size != total_size:
+                         try: os.remove(part_path)
                          except OSError: pass
                          return False, None, "Incomplete download"
+                    valid_image, validation_reason = (
+                        validate_video_file(Path(part_path)) if is_video else validate_image_file(Path(part_path))
+                    )
+                    if not valid_image:
+                         try: os.remove(part_path)
+                         except OSError: pass
+                         return False, None, f"Image validation failed: {validation_reason}"
+                    os.replace(part_path, final_image_path)
                     self.logger.debug(f"Successfully downloaded: {final_image_path}")
                     return True, final_image_path, None
 
@@ -1224,13 +1265,11 @@ class CivitaiDownloader:
             return False, None, reason
 
         finally:
-            if final_image_path and not os.path.exists(final_image_path):
-                partial_file_path_to_check = final_image_path + ".partial"
-                if os.path.exists(partial_file_path_to_check):
-                     try:
-                          os.remove(partial_file_path_to_check)
-                     except OSError:
-                          pass
+            if part_path and os.path.exists(part_path):
+                try:
+                    os.remove(part_path)
+                except OSError:
+                    pass
                       
     async def _write_meta_data(self, meta: Optional[Dict[str, Any]], base_output_path_no_ext: str, image_id: str, username: Optional[str], base_model: Optional[str] = None) -> Tuple[bool, Optional[str]]:
         """Writes metadata to a .txt file.
@@ -1578,6 +1617,8 @@ class CivitaiDownloader:
         browsing_levels_raw = getattr(self.args, "browsing_levels", None)
         if browsing_levels_raw:
             allowed_level_mask = self._gallery_browsing_level() or 0
+            if not allowed_level_mask:
+                return False
             raw_level = item.get("browsingLevel", item.get("nsfwLevel"))
             level_map = {
                 "none": 1, "pg": 1,
@@ -1649,10 +1690,10 @@ class CivitaiDownloader:
             # Some metadata exporters append the negative prompt to the prompt text.
             # Never reject an image just because a forbidden word is listed as something to avoid.
             prompt_text = re.split(r"(?im)\bnegative\s+prompt\s*:", prompt_text, maxsplit=1)[0]
-            prompt_lower = prompt_text.lower()
+            prompt_lower = unicodedata.normalize("NFKC", prompt_text).casefold()
             if include_raw.strip():
-                inc_words = [w.strip().lower() for w in include_raw.split(",") if w.strip()]
-                if inc_words and not all(w in prompt_lower for w in inc_words):
+                inc_words = [w.strip() for w in include_raw.split(",") if w.strip()]
+                if inc_words and not all(_prompt_contains_any_term(prompt_lower, [word]) for word in inc_words):
                     return False
             exclude_terms = [w.strip() for w in exclude_raw.split(",") if w.strip()]
             if exclude_terms and _prompt_contains_any_term(prompt_lower, exclude_terms):
@@ -1719,7 +1760,7 @@ class CivitaiDownloader:
              self.images_downloaded_count += 1
              self.new_images_downloaded_count += 1
              if getattr(self.args, "gui_progress", False):
-                 print(f"GUI_PROGRESS {self.new_images_downloaded_count}", flush=True)
+                 _emit_gui_event("download-count", count=self.new_images_downloaded_count)
              if self.mode == '3':  # Tag search mode - track per-model counts
                  if model_id is not None:
                      self.per_model_counts[model_id] = self.per_model_counts.get(model_id, 0) + 1
@@ -1823,7 +1864,13 @@ class CivitaiDownloader:
                       current_downloads = result_entry.get('success_count', 0)
                       current_skipped = result_entry.get('skipped_count', 0)
                       display_pass_label = f" [{pass_label}]" if pass_label else ""
-                      print(f"[{identifier_display}{display_pass_label}] Page {page_count}: Downloaded {current_downloads} | Skipped {current_skipped} | API items processed: {identifier_api_items}")
+                      if getattr(self.args, "gui_progress", False):
+                          _emit_gui_event(
+                              "page-progress", page=page_count, downloaded=current_downloads,
+                              skipped=current_skipped, api_items=identifier_api_items,
+                          )
+                      else:
+                          print(f"[{identifier_display}{display_pass_label}] Page {page_count}: Downloaded {current_downloads} | Skipped {current_skipped} | API items processed: {identifier_api_items}")
 
                      # Issue #8: Check if image limit reached, stop pagination if so
                       if ((self.max_images and self.images_downloaded_count >= self.max_images)

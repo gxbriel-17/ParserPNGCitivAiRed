@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import codecs
 import os
 import queue
 import re
@@ -8,9 +9,16 @@ import subprocess
 import threading
 import tkinter as tk
 import urllib.request
+from dataclasses import replace
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import unquote, urlparse
+
+from core.civitai_url import parse_civitai_model_url
+from core.contracts import FilterPolicy, JobSpec
+from core.downloader_args import build_downloader_args
+from core.http_security import CivitaiApiRedirectHandler
+from core.settings_store import load_settings, save_settings
 
 
 APP_DIR = Path(__file__).resolve().parent
@@ -21,21 +29,15 @@ PYTHON = REPO_DIR / ".venv" / "Scripts" / "python.exe"
 
 
 def _resolve_settings_path() -> Path:
-    """Resolve user settings path in LocalAppData, migrating from legacy APP_DIR if needed."""
+    """Resolve the per-user settings location without touching the filesystem."""
     local_app_data = os.environ.get("LOCALAPPDATA")
     if not local_app_data:
         return APP_DIR / "civitai_gui_settings.json"
-    target_dir = Path(local_app_data) / "ParserPNGCitivAiRed"
-    target_dir.mkdir(parents=True, exist_ok=True)
-    target = target_dir / "civitai_gui_settings.json"
-    legacy = APP_DIR / "civitai_gui_settings.json"
-    if not target.exists() and legacy.exists():
-        import shutil
-        shutil.copy2(legacy, target)
-    return target
+    return Path(local_app_data) / "ParserPNGCitivAiRed" / "civitai_gui_settings.json"
 
 
 SETTINGS = _resolve_settings_path()
+LEGACY_SETTINGS = APP_DIR / "civitai_gui_settings.json"
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".avif"}
 
 
@@ -46,7 +48,7 @@ def fetch_civitai_folder_title(model_id: str, version_id: str | None, api_key: s
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
         request = urllib.request.Request(f"https://civitai.com/api/v1/models/{model_id}", headers=headers)
-        with urllib.request.urlopen(request, timeout=8) as response:
+        with urllib.request.build_opener(CivitaiApiRedirectHandler()).open(request, timeout=8) as response:
             model = json.loads(response.read().decode("utf-8"))
         title = str(model.get("name") or "").strip()
         if version_id:
@@ -62,17 +64,8 @@ def fetch_civitai_folder_title(model_id: str, version_id: str | None, api_key: s
 
 
 def parse_model_url(value: str) -> tuple[str, str | None]:
-    parsed = urlparse(value.strip())
-    host = (parsed.hostname or "").lower()
-    if not (host.endswith("civitai.com") or host.endswith("civitai.red")):
-        raise ValueError("Вставь ссылку на civitai.com или civitai.red.")
-    match = re.search(r"/models/(\d+)(?:/|$)", parsed.path)
-    if not match:
-        raise ValueError("В ссылке не найден ID модели. Открой страницу модели и скопируй её адрес.")
-    version = parse_qs(parsed.query).get("modelVersionId", [None])[0]
-    if version and not version.isdigit():
-        raise ValueError("modelVersionId в ссылке должен быть числом.")
-    return match.group(1), version
+    model_id, version_id, _ = parse_civitai_model_url(value)
+    return model_id, version_id
 
 
 class CivitaiGui:
@@ -83,9 +76,15 @@ class CivitaiGui:
         window_height = max(720, min(1030, screen_height - 50))
         self.root.geometry(f"760x{window_height}")
         self.root.minsize(660, min(740, window_height))
-        self.events: queue.Queue = queue.Queue()
+        self.events: queue.Queue = queue.Queue(maxsize=5000)
+        self.progress_snapshot_lock = threading.Lock()
+        self.progress_snapshot: tuple | None = None
+        self.progress_marker_pending = False
+        self.file_count_scan_active = False
+        self.tag_search_generation = 0
         self.process: subprocess.Popen | None = None
         self.running = False
+        self.cancel_requested = False
         self.target_key = ""
         self.resolved_folder_titles: dict[tuple[str, str | None], str] = {}
         self.settings = self._load_settings()
@@ -132,12 +131,10 @@ class CivitaiGui:
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def _load_settings(self) -> dict:
-        try:
-            return json.loads(SETTINGS.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return {}
+        legacy_path = LEGACY_SETTINGS if SETTINGS != LEGACY_SETTINGS else None
+        return load_settings(SETTINGS, legacy_path)
 
-    def _save_settings(self) -> None:
+    def _save_settings(self) -> bool:
         self.settings.update({
             "url": self.url_var.get().strip(),
             "output": self.output_var.get().strip(),
@@ -163,7 +160,12 @@ class CivitaiGui:
             "skip_buzz": self.skip_buzz_var.get(),
         })
         self.settings.pop("nsfw", None)
-        SETTINGS.write_text(json.dumps(self.settings, ensure_ascii=False, indent=2), encoding="utf-8")
+        try:
+            self.settings = save_settings(SETTINGS, self.settings)
+            return True
+        except (OSError, TypeError, ValueError) as error:
+            messagebox.showwarning("Настройки не сохранены", f"Не удалось безопасно сохранить настройки: {error}")
+            return False
 
     def _build_ui(self) -> None:
         outer = ttk.Frame(self.root, padding=16)
@@ -350,8 +352,15 @@ class CivitaiGui:
         folder.mkdir(parents=True, exist_ok=True)
         subprocess.Popen(["explorer.exe", str(folder)])
 
-    def _target_paths(self, model_id: str, version_id: str | None, folder_name: str | None = None) -> tuple[Path, Path]:
-        output = Path(self.output_var.get().strip()).expanduser().resolve()
+    def _target_paths(
+        self,
+        model_id: str,
+        version_id: str | None,
+        folder_name: str | None = None,
+        output_dir: str | Path | None = None,
+    ) -> tuple[Path, Path]:
+        output_value = output_dir if output_dir is not None else self.output_var.get().strip()
+        output = Path(output_value).expanduser().resolve()
         if version_id:
             folder = folder_name or f"modelVersion_{version_id}"
             return output / "Model_Version_ID_Search" / folder, output / f"civitai-version-{version_id}.zip"
@@ -362,14 +371,16 @@ class CivitaiGui:
         if self.running:
             return
         try:
-            model_id, version_id = parse_model_url(self.url_var.get())
+            model_id, version_id, source_url = parse_civitai_model_url(self.url_var.get())
             if not self.output_var.get().strip():
                 raise ValueError("Выбери папку для загрузки.")
             if not DOWNLOADER.exists():
                 raise ValueError(f"Не найден файл загрузчика приложения: {DOWNLOADER}")
             if not PYTHON.exists():
                 raise ValueError("Не найдено Python-окружение. Запусти файл Запустить_приложение.bat.")
-            workers = max(1, min(16, int(self.workers_var.get())))
+            workers = int(self.workers_var.get())
+            if not 1 <= workers <= 16:
+                raise ValueError("Параллельных загрузок должно быть от 1 до 16.")
             image_limit = int(self.limit_var.get())
             if not 0 <= image_limit <= 100000:
                 raise ValueError("Лимит должен быть числом от 0 до 100000. Укажи 0, чтобы скачать всю галерею.")
@@ -384,85 +395,99 @@ class CivitaiGui:
             min_react = int(self.min_reactions_var.get().strip() or 0)
             if min_w < 0 or min_h < 0 or min_react < 0:
                 raise ValueError("Минимальные ширина, высота и реакции не могут быть отрицательными.")
+            orientation_map = {"Любая": "any", "Портрет": "portrait", "Альбом": "landscape", "Квадрат": "square"}
+            gender_map = {"Любой": "any", "Только девушки": "female_only", "Только парни": "male_only"}
+            if self.orientation_var.get() not in orientation_map:
+                raise ValueError("Выбери один из поддерживаемых вариантов ориентации.")
+            if self.gender_var.get() not in gender_map:
+                raise ValueError("Выбери один из поддерживаемых вариантов фильтра пола.")
+            if self.quality_var.get() not in {"Оригинал (HD)", "Быстрее (SD)"}:
+                raise ValueError("Выбери поддерживаемое качество изображения.")
+            parse_csv = lambda value: tuple(part.strip() for part in value.split(",") if part.strip())
+            filter_policy = FilterPolicy(
+                browsing_levels=tuple(selected_levels),
+                orientation=orientation_map.get(self.orientation_var.get(), "any"),
+                min_width=min_w,
+                min_height=min_h,
+                min_reactions=min_react,
+                require_meta=self.require_meta_var.get(),
+                include_words=parse_csv(self.include_words_var.get()),
+                exclude_words=parse_csv(self.exclude_words_var.get()),
+                gender=gender_map.get(self.gender_var.get(), "any"),
+                skip_prompt_blacklist=self.skip_buzz_var.get(),
+                allow_unknown_rating=False,
+            )
+            job = JobSpec(
+                source="civitai",
+                source_url=source_url,
+                output_dir=self.output_var.get().strip(),
+                model_id=model_id,
+                version_id=version_id,
+                username=self.username_var.get().strip() or None,
+                tag_ids=tuple(tag_ids),
+                base_models=parse_csv(self.base_models_var.get()),
+                sort=self.sort_var.get(),
+                period=self.period_var.get(),
+                quality="original" if self.quality_var.get().startswith("Оригинал") else "sd",
+                image_limit=image_limit,
+                workers=workers,
+                redownload=self.redownload_var.get(),
+                save_meta=self.save_meta_var.get(),
+                create_zip=self.create_zip_var.get(),
+                filter_policy=filter_policy,
+            )
         except (ValueError, OSError) as error:
             messagebox.showerror("Не могу начать загрузку", str(error))
             return
 
         if self.running:
             return
-        options = {
-            "workers": workers,
-            "image_limit": image_limit,
-            "tag_ids": tag_ids,
-            "selected_levels": selected_levels,
-            "min_w": min_w,
-            "min_h": min_h,
-            "min_react": min_react,
-            "url": self.url_var.get().strip(),
-            "output": self.output_var.get().strip(),
-            "quality": self.quality_var.get(),
-            "redownload": self.redownload_var.get(),
-            "sort": self.sort_var.get(),
-            "period": self.period_var.get(),
-            "base_models": self.base_models_var.get().strip(),
-            "username": self.username_var.get().strip(),
-            "orientation": self.orientation_var.get(),
-            "gender": self.gender_var.get(),
-            "require_meta": self.require_meta_var.get(),
-            "save_meta": self.save_meta_var.get(),
-            "include_words": self.include_words_var.get().strip(),
-            "exclude_words": self.exclude_words_var.get().strip(),
-            "skip_buzz": self.skip_buzz_var.get(),
-            "api_key": self.api_key_var.get().strip(),
-            "create_zip": self.create_zip_var.get(),
-        }
+        api_key = self.api_key_var.get().strip()
         self.running = True
+        self.cancel_requested = False
         self.start_button.configure(state="disabled")
         self.status_var.set("Получаю название модели из Civitai…")
         threading.Thread(
             target=self._resolve_folder_title,
-            args=(model_id, version_id, options),
+            args=(job, api_key),
             daemon=True,
         ).start()
 
-    def _resolve_folder_title(self, model_id: str, version_id: str | None, options: dict) -> None:
-        title = fetch_civitai_folder_title(model_id, version_id, options["api_key"])
-        self.root.after(0, self._start_download, model_id, version_id, title, options)
-
-    def _start_download(self, model_id: str, version_id: str | None, title: str, options: dict) -> None:
-        try:
-            current_model_id, current_version_id = parse_model_url(self.url_var.get())
-        except ValueError:
-            current_model_id, current_version_id = None, None
-        if (current_model_id, current_version_id) != (model_id, version_id):
-            self.running = False
-            self.start_button.configure(state="normal")
-            self.status_var.set("Ссылка изменилась во время запроса. Нажми «Скачать галерею» ещё раз.")
+    def _resolve_folder_title(self, job: JobSpec, api_key: str) -> None:
+        title = fetch_civitai_folder_title(job.model_id, job.version_id, api_key)
+        if self.cancel_requested:
+            self.events.put(("cancelled",))
             return
+        try:
+            self.root.after(0, self._start_download, job, title, api_key)
+        except tk.TclError:
+            pass
+
+    def _start_download(self, job: JobSpec, title: str, api_key: str) -> None:
+        try:
+            self._start_download_impl(job, title, api_key)
+        except Exception as error:
+            self.events.put(("error", f"Не удалось подготовить загрузку: {error}"))
+
+    def _start_download_impl(self, job: JobSpec, title: str, api_key: str) -> None:
+        model_id, version_id = job.model_id, job.version_id
         if title:
             self.resolved_folder_titles[(model_id, version_id)] = title
-        self._update_folder_preview()
-
-        workers = options["workers"]
-        image_limit = options["image_limit"]
-        tag_ids = options["tag_ids"]
-        selected_levels = options["selected_levels"]
-        min_w, min_h, min_react = options["min_w"], options["min_h"], options["min_react"]
 
         target = f"version:{version_id}" if version_id else f"model:{model_id}"
         self.target_key = target
-        output = Path(options["output"]).expanduser().resolve()
+        output = Path(job.output_dir)
         output.mkdir(parents=True, exist_ok=True)
-        raw_url = options["url"]
+        raw_url = job.source_url
         safe_url_name = self._folder_name_for_url(raw_url)
-        image_folder, zip_path = self._target_paths(model_id, version_id, safe_url_name or None)
+        image_folder, zip_path = self._target_paths(model_id, version_id, safe_url_name or None, job.output_dir)
         self.current_image_folder = image_folder
-        self.download_limit = image_limit
+        self.download_limit = job.image_limit
         self.progress_over_limit = False
         self.progress_bar.stop()
-        if image_limit:
-            self.progress_bar.configure(mode="determinate", maximum=image_limit, value=0)
-            self.progress_text_var.set(f"0 / {image_limit} новых")
+        if job.image_limit:
+            self.progress_bar.configure(mode="determinate", maximum=job.image_limit, value=0)
+            self.progress_text_var.set(f"0 / {job.image_limit} новых")
         else:
             self.progress_bar.configure(mode="indeterminate", maximum=100, value=0)
             self.progress_bar.start(12)
@@ -475,69 +500,44 @@ class CivitaiGui:
             # Upgrade from versions that only remembered the output root and used
             # a different folder name: tracked rows point at files in that folder.
             changed_folder = True
-        redownload = options["redownload"] or changed_output or changed_folder
+        redownload = job.redownload or changed_output or changed_folder
         self.settings[f"output:{target}"] = str(output)
         self.settings[f"folder:{target}"] = str(image_folder)
         self._save_settings()
 
         if version_id:
-            args = ["--mode", "4", "--model_version_id", version_id]
             self.status_var.set(f"Версия {version_id}: получаю список через API…")
         else:
-            args = ["--mode", "2", "--model_id", model_id]
             self.status_var.set(f"Модель {model_id}: получаю список через API…")
-        args += [
-            "--quality", "2" if options["quality"].startswith("Оригинал") else "1",
-            "--redownload", "1" if redownload else "2",
-            "--no_videos", "--no_sort", "--semaphore_limit", str(workers),
-            "--gui_progress",
-            "--output_dir", str(output),
-            "--gallery_sort", options["sort"],
-            "--gallery_period", options["period"],
-        ]
-        if image_limit:
-            args += ["--max_new_images", str(image_limit)]
-            self.status_var.set(f"Лимит: до {image_limit} новых изображений за этот запуск.")
-        if options["base_models"]: args += ["--gallery_base_models", options["base_models"]]
-        if options["username"]: args += ["--gallery_username", options["username"]]
-        if tag_ids: args += ["--gallery_tag_ids", ",".join(tag_ids)]
-        args += ["--browsing_levels", ",".join(str(x) for x in selected_levels)]
-        orientation_map = {"Любая": "any", "Портрет": "portrait", "Альбом": "landscape", "Квадрат": "square"}
-        orient = orientation_map.get(options["orientation"], "any")
-        if orient != "any": args += ["--orientation", orient]
-        gender_map = {"Любой": "any", "Только девушки": "female_only", "Только парни": "male_only"}
-        gender = gender_map.get(options["gender"], "any")
-        if gender != "any": args += ["--gender_filter", gender]
-        if safe_url_name: args += ["--folder_name", safe_url_name]
-        if min_w > 0: args += ["--min_width", str(min_w)]
-        if min_h > 0: args += ["--min_height", str(min_h)]
-        if min_react > 0: args += ["--min_reactions", str(min_react)]
-        if options["require_meta"]: args += ["--require_meta"]
-        if not options["save_meta"]: args += ["--no_meta_files"]
-        if options["include_words"]: args += ["--include_words", options["include_words"]]
-        exclusions = [word.strip() for word in options["exclude_words"].split(",") if word.strip()]
-        if options["skip_buzz"]:
-            args += ["--skip_prompt_blacklist"]
-        if exclusions:
-            args += ["--exclude_words", ",".join(dict.fromkeys(exclusions))]
-        if (changed_output or changed_folder) and not options["redownload"]:
+        if job.image_limit:
+            self.status_var.set(f"Лимит: до {job.image_limit} новых изображений за этот запуск.")
+        effective_job = replace(job, target_dir=str(image_folder), redownload=redownload)
+        args = build_downloader_args(effective_job, folder_name=safe_url_name)
+        policy = effective_job.filter_policy
+        if (changed_output or changed_folder) and not job.redownload:
             self._append_log("Папка изменилась: повторно загружаю этот target, иначе SQLite пропустил бы готовые файлы.")
         self._append_log(
-            f"Фильтры API: sort={options['sort']}, period={options['period']}, "
-            f"browsingLevel={sum(selected_levels)}, baseModel={options['base_models'] or 'all'}, "
-            f"creator={options['username'] or 'all'}, tagIds={','.join(tag_ids) or 'all'}, "
-            f"skipPromptBlacklist={options['skip_buzz']}"
+            f"Задание {effective_job.canonical_hash()[:12]} · Фильтры API: sort={effective_job.sort}, period={effective_job.period}, "
+            f"browsingLevel={sum(policy.browsing_levels)}, baseModel={','.join(effective_job.base_models) or 'all'}, "
+            f"creator={effective_job.username or 'all'}, tagIds={','.join(effective_job.tag_ids) or 'all'}, "
+            f"skipPromptBlacklist={policy.skip_prompt_blacklist}"
         )
         self._append_log("Запуск: " + " ".join(args[:-2]))
         self.stop_button.configure(state="normal")
-        api_key = options["api_key"]
-        url_text = options["url"]
-        create_zip = options["create_zip"]
         self.api_key_var.set("")
-        thread = threading.Thread(target=self._run_download, args=(args, image_folder, zip_path, api_key, url_text, create_zip), daemon=True)
+        thread = threading.Thread(
+            target=self._run_download,
+            args=(args, image_folder, zip_path, api_key, raw_url, job.create_zip,
+                  "modelVersion" if version_id else "model", version_id or model_id,
+                  "HD" if job.quality == "original" else "SD"),
+            daemon=True,
+        )
         thread.start()
 
-    def _run_download(self, args: list[str], image_folder: Path, zip_path: Path, api_key: str, url_text: str, create_zip: bool) -> None:
+    def _run_download(
+        self, args: list[str], image_folder: Path, zip_path: Path, api_key: str,
+        url_text: str, create_zip: bool, target_type: str, target_id: str, quality: str,
+    ) -> None:
         try:
             flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             environment = os.environ.copy()
@@ -564,20 +564,25 @@ class CivitaiGui:
             )
             assert self.process.stdout is not None
             pending = ""
+            decoder = codecs.getincrementaldecoder("utf-8")("replace")
             while True:
                 chunk = os.read(self.process.stdout.fileno(), 4096)
                 if not chunk:
                     break
-                pending += chunk.decode("utf-8", errors="replace")
+                pending += decoder.decode(chunk)
                 lines = re.split(r"[\r\n]+", pending)
                 pending = lines.pop()
                 for line in lines:
                     if line.strip():
                         self._handle_child_line(line.strip())
+            pending += decoder.decode(b"", final=True)
             if pending.strip():
                 self._handle_child_line(pending.strip())
             exit_code = self.process.wait()
             if exit_code != 0:
+                if self.cancel_requested:
+                    self.events.put(("cancelled",))
+                    return
                 self.events.put(("done", exit_code, None, None))
                 return
 
@@ -591,7 +596,11 @@ class CivitaiGui:
             self.events.put(("status", "Скачивание закончено. Собираю ZIP…"))
             self.events.put(("progress-mode", "indeterminate", "Упаковка ZIP…"))
             pack = subprocess.Popen(
-                [str(PYTHON), str(ZIPPER), str(final_folder), str(zip_path)],
+                [
+                    str(PYTHON), str(ZIPPER), str(final_folder), str(zip_path),
+                    "--database", str(REPO_DIR / "tracking_database.sqlite"),
+                    "--target-type", target_type, "--target-id", target_id, "--quality", quality,
+                ],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=False,
@@ -601,19 +610,24 @@ class CivitaiGui:
             self.process = pack
             assert pack.stdout is not None
             pending = ""
+            decoder = codecs.getincrementaldecoder("utf-8")("replace")
             while True:
                 chunk = os.read(pack.stdout.fileno(), 4096)
                 if not chunk:
                     break
-                pending += chunk.decode("utf-8", errors="replace")
+                pending += decoder.decode(chunk)
                 lines = re.split(r"[\r\n]+", pending)
                 pending = lines.pop()
                 for line in lines:
                     if line.strip():
                         self._handle_zip_line(line.strip())
+            pending += decoder.decode(b"", final=True)
             if pending.strip():
                 self._handle_zip_line(pending.strip())
             pack_code = pack.wait()
+            if self.cancel_requested:
+                self.events.put(("cancelled",))
+                return
             if pack_code == 0:
                 self.events.put(("progress-complete",))
             self.events.put(("done", pack_code, str(zip_path) if pack_code == 0 else None, None))
@@ -621,20 +635,30 @@ class CivitaiGui:
             self.events.put(("error", str(error)))
 
     def _stop(self) -> None:
+        self.cancel_requested = True
         if self.process and self.process.poll() is None:
             self.status_var.set("Останавливаю. Уже завершённые файлы останутся учтены SQLite.")
-            self.process.terminate()
+            process = self.process
+            process.terminate()
+            self.root.after(5000, lambda: process.kill() if process.poll() is None else None)
             self.stop_button.configure(state="disabled")
+        elif self.running:
+            self.events.put(("cancelled",))
 
     def _handle_child_line(self, line: str) -> None:
-        progress = re.search(r"^GUI_PROGRESS (\d+)$", line)
-        if progress:
-            self.events.put(("download-count", int(progress.group(1))))
-            return
-        match = re.search(r"Page (\d+): Downloaded (\d+) \| Skipped (\d+) \| API items processed: (\d+)", line)
-        if match:
-            page, downloaded, skipped, api_items = map(int, match.groups())
-            self.events.put(("download-progress", page, downloaded, skipped, api_items))
+        if line.startswith("GUI_EVENT "):
+            try:
+                event = json.loads(line[len("GUI_EVENT "):])
+                if event.get("version") != 1:
+                    raise ValueError("unsupported GUI event version")
+                if event.get("type") == "download-count":
+                    self._publish_progress_event(("download-count", int(event["count"])))
+                elif event.get("type") == "page-progress":
+                    self._publish_progress_event(("download-progress", int(event["page"]), int(event["downloaded"]), int(event["skipped"]), int(event["api_items"])))
+                else:
+                    self.events.put(("log", f"Событие загрузчика не поддерживается: {event.get('type')}"))
+            except (ValueError, KeyError, TypeError, json.JSONDecodeError) as error:
+                self.events.put(("log", f"Некорректное событие загрузчика: {error}"))
             return
         # tqdm refreshes the terminal with carriage returns; keep those transient
         # byte counters out of the persistent application log.
@@ -644,12 +668,25 @@ class CivitaiGui:
             self.events.put(("log", line.strip()))
 
     def _handle_zip_line(self, line: str) -> None:
-        match = re.search(r"Packed (\d+)/(\d+) images", line)
-        if match:
-            packed, total = map(int, match.groups())
-            self.events.put(("zip-progress", packed, total))
-        elif line.strip():
+        if line.startswith("GUI_EVENT "):
+            try:
+                event = json.loads(line[len("GUI_EVENT "):])
+                if event.get("version") != 1 or event.get("type") != "zip-progress":
+                    raise ValueError("unsupported ZIP event")
+                self._publish_progress_event(("zip-progress", int(event["packed"]), int(event["total"])))
+            except (ValueError, KeyError, TypeError, json.JSONDecodeError) as error:
+                self.events.put(("log", f"Некорректное событие ZIP: {error}"))
+            return
+        if line.strip():
             self.events.put(("log", line.strip()))
+
+    def _publish_progress_event(self, event: tuple) -> None:
+        with self.progress_snapshot_lock:
+            self.progress_snapshot = event
+            if self.progress_marker_pending:
+                return
+            self.progress_marker_pending = True
+        self.events.put(("progress-snapshot",))
 
     def _update_download_progress(self, downloaded: int) -> None:
         limit = getattr(self, "download_limit", 0)
@@ -670,6 +707,9 @@ class CivitaiGui:
     def _append_log(self, line: str) -> None:
         self.log.configure(state="normal")
         self.log.insert("end", line + "\n")
+        line_count = int(self.log.index("end-1c").split(".")[0])
+        if line_count > 2000:
+            self.log.delete("1.0", f"{line_count - 1500}.0")
         self.log.see("end")
         self.log.configure(state="disabled")
 
@@ -690,6 +730,33 @@ class CivitaiGui:
                     self.count_var.set(f"Страница: {page} · пропущено: {skipped} · получено: {api_items}")
                 elif event[0] == "download-count":
                     self._update_download_progress(event[1])
+                elif event[0] == "progress-snapshot":
+                    with self.progress_snapshot_lock:
+                        snapshot = self.progress_snapshot
+                        self.progress_snapshot = None
+                        self.progress_marker_pending = False
+                    if snapshot:
+                        kind = snapshot[0]
+                        if kind == "download-count":
+                            self._update_download_progress(snapshot[1])
+                        elif kind == "download-progress":
+                            _, page, downloaded, skipped, api_items = snapshot
+                            if self.progress_bar.cget("mode") != "indeterminate":
+                                self._update_download_progress(downloaded)
+                            elif not getattr(self, "progress_over_limit", False):
+                                self.progress_text_var.set(f"Стр. {page} · скачано {downloaded}")
+                            self.count_var.set(f"Страница: {page} · пропущено: {skipped} · получено: {api_items}")
+                        elif kind == "zip-progress":
+                            _, packed, total = snapshot
+                            self.progress_bar.stop()
+                            self.progress_bar.configure(mode="determinate", maximum=max(total, 1), value=packed)
+                            self.progress_text_var.set(f"ZIP {packed} / {total}")
+                elif event[0] == "file-count":
+                    self.file_count_scan_active = False
+                    self.count_var.set(f"Изображений в папке: {event[1]}")
+                elif event[0] == "file-count-error":
+                    self.file_count_scan_active = False
+                    self._append_log(f"Не удалось обновить число файлов: {event[1]}")
                 elif event[0] == "progress-mode":
                     _, mode, label = event
                     self.progress_bar.stop()
@@ -711,6 +778,11 @@ class CivitaiGui:
                     self.progress_bar.stop()
                     self.progress_text_var.set("Ошибка")
                     self._append_log(event[1])
+                    self._finish_ui()
+                elif event[0] == "cancelled":
+                    self.status_var.set("Загрузка отменена. Уже завершённые файлы сохранены и учтены.")
+                    self.progress_bar.stop()
+                    self.progress_text_var.set("Отменено")
                     self._finish_ui()
                 elif event[0] == "done":
                     _, code, zip_path, message = event
@@ -737,16 +809,31 @@ class CivitaiGui:
         self.stop_button.configure(state="disabled")
 
     def _refresh_file_count(self) -> None:
-        try:
-            if self.target_key:
-                folder = getattr(self, "current_image_folder", None)
-                if folder is None:
-                    folder = Path(self.output_var.get().strip()).expanduser()
-                count = sum(1 for item in folder.rglob("*") if item.is_file() and item.suffix.lower() in IMAGE_EXTENSIONS) if folder.exists() else 0
-                self.count_var.set(f"Изображений в папке: {count}")
-        except OSError:
-            pass
-        self.root.after(1200, self._refresh_file_count)
+        folder = getattr(self, "current_image_folder", None)
+        if self.target_key and folder and not self.file_count_scan_active:
+            self.file_count_scan_active = True
+
+            def count_files() -> None:
+                try:
+                    count = 0
+                    pending = [Path(folder)]
+                    while pending:
+                        current = pending.pop()
+                        try:
+                            with os.scandir(current) as entries:
+                                for entry in entries:
+                                    if entry.is_dir(follow_symlinks=False):
+                                        pending.append(Path(entry.path))
+                                    elif entry.is_file(follow_symlinks=False) and Path(entry.name).suffix.lower() in IMAGE_EXTENSIONS:
+                                        count += 1
+                        except FileNotFoundError:
+                            continue
+                    self.events.put(("file-count", count))
+                except OSError as error:
+                    self.events.put(("file-count-error", str(error)))
+
+            threading.Thread(target=count_files, daemon=True).start()
+        self.root.after(5000, self._refresh_file_count)
 
     def _set_rating_preset(self, levels: tuple[int, ...]) -> None:
         for lvl, var in self.level_vars.items():
@@ -765,31 +852,91 @@ class CivitaiGui:
         top.pack(fill="x")
         q_var = tk.StringVar()
         ttk.Entry(top, textvariable=q_var).pack(side="left", fill="x", expand=True, padx=(0, 6))
+        search_button = ttk.Button(top, text="Найти")
+        search_button.pack(side="left")
         listbox = tk.Listbox(win, selectmode="extended")
         listbox.pack(fill="both", expand=True, padx=8, pady=(0, 6))
         found_items: list[tuple[int, str]] = []
+        tag_cache: dict[str, list[tuple[int, str]]] = {}
+        debounce_handle: str | None = None
 
         def do_search(*_: object) -> None:
             query = q_var.get().strip()
             if not query:
                 return
+            self.tag_search_generation += 1
+            generation = self.tag_search_generation
             listbox.delete(0, "end")
             found_items.clear()
-            try:
-                url = f"https://civitai.com/api/v1/tags?limit=30&query={urllib.parse.quote(query)}"
-                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-                with urllib.request.urlopen(req, timeout=8) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-                for item in data.get("items", []):
-                    tid = item.get("id")
-                    name = item.get("name", "")
-                    if tid is not None:
-                        found_items.append((int(tid), name))
-                        listbox.insert("end", f"{name} (ID: {tid})")
-                if not found_items:
-                    listbox.insert("end", "Ничего не найдено")
-            except Exception as exc:
-                listbox.insert("end", f"Ошибка: {exc}")
+            cached = tag_cache.get(query.casefold())
+            if cached is not None:
+                search_button.configure(state="normal")
+                found_items[:] = cached
+                for tid, name in cached:
+                    listbox.insert("end", f"{name} (ID: {tid})")
+                return
+            search_button.configure(state="disabled")
+
+            def search() -> None:
+                try:
+                    url = f"https://civitai.com/api/v1/tags?limit=30&query={urllib.parse.quote(query)}"
+                    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+                    opener = urllib.request.build_opener(CivitaiApiRedirectHandler())
+                    with opener.open(req, timeout=8) as resp:
+                        data = json.loads(resp.read().decode("utf-8"))
+                    results = [
+                        (int(item["id"]), str(item.get("name", "")))
+                        for item in data.get("items", [])
+                        if item.get("id") is not None
+                    ]
+                    tag_cache[query.casefold()] = results
+                    error_text = ""
+                except Exception as exc:
+                    results, error_text = [], str(exc)
+
+                def apply_result() -> None:
+                    if not win.winfo_exists():
+                        return
+                    if generation != self.tag_search_generation:
+                        return
+                    search_button.configure(state="normal")
+                    found_items[:] = results
+                    if error_text:
+                        listbox.insert("end", f"Ошибка: {error_text}")
+                    elif not results:
+                        listbox.insert("end", "Ничего не найдено")
+                    else:
+                        for tid, name in results:
+                            listbox.insert("end", f"{name} (ID: {tid})")
+
+                self.root.after(0, apply_result)
+
+            threading.Thread(target=search, daemon=True).start()
+
+        def schedule_search(*_: object) -> None:
+            nonlocal debounce_handle
+            self.tag_search_generation += 1
+            generation = self.tag_search_generation
+            if debounce_handle:
+                try:
+                    self.root.after_cancel(debounce_handle)
+                except tk.TclError:
+                    pass
+            if len(q_var.get().strip()) < 2:
+                search_button.configure(state="normal")
+                listbox.delete(0, "end")
+                found_items.clear()
+                return
+
+            def start_if_current() -> None:
+                if generation == self.tag_search_generation:
+                    do_search()
+
+            debounce_handle = self.root.after(350, start_if_current)
+
+        def close_search() -> None:
+            self.tag_search_generation += 1
+            win.destroy()
 
         def add_selected() -> None:
             existing = [x.strip() for x in self.tag_ids_var.get().split(",") if x.strip()]
@@ -801,8 +948,10 @@ class CivitaiGui:
             self.tag_ids_var.set(", ".join(existing))
             win.destroy()
 
-        ttk.Button(top, text="Найти", command=do_search).pack(side="left")
+        search_button.configure(command=do_search)
+        q_var.trace_add("write", schedule_search)
         win.bind("<Return>", do_search)
+        win.protocol("WM_DELETE_WINDOW", close_search)
         ttk.Button(win, text="Добавить выбранные ID", command=add_selected).pack(pady=(0, 8))
 
     def _on_close(self) -> None:

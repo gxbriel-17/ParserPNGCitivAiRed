@@ -1,67 +1,106 @@
 (() => {
-  if (window.__civitaiImageIdCollector) return;
-  window.__civitaiImageIdCollector = true;
+  if (window.__civitaiImageIdCollectorV2) return;
+  window.__civitaiImageIdCollectorV2 = true;
 
-  const modelTarget = () => {
-    const m = location.pathname.match(/\/models\/(\d+)/i);
-    if (!m) return null;
-    return { modelId: Number(m[1]), modelVersionId: Number(new URL(location.href).searchParams.get('modelVersionId')) || null };
-  };
-  const targetKey = target => `image-ids:${target.modelId}:${target.modelVersionId || 'all'}`;
+  const seen = new Set();
+  const roots = new Set();
+  let scanTimer = 0;
+  let lastRoute = '';
 
-  async function rememberTarget(target) {
-    if (target) await chrome.storage.local.set({ activeModelTarget: target });
+  function modelTarget() {
+    const match = location.pathname.match(/^\/models\/(\d+)/i);
+    if (!match) return null;
+    const version = new URL(location.href).searchParams.get('modelVersionId');
+    return { modelId: Number(match[1]), modelVersionId: /^\d+$/.test(version || '') ? Number(version) : null };
   }
 
-  async function addImageId(id, target) {
-    if (!/^\d+$/.test(String(id))) return;
-    const saved = await chrome.storage.local.get('activeModelTarget');
-    const context = target || saved.activeModelTarget;
-    if (!context?.modelId) return;
-    const key = targetKey(context);
-    const data = await chrome.storage.local.get(key);
-    const ids = new Set(data[key] || []);
-    ids.add(String(id));
-    await chrome.storage.local.set({ [key]: [...ids] });
+  function send(message) {
+    chrome.runtime.sendMessage(message).catch(error => console.warn('Civitai collector:', error));
   }
 
-  function collectLinks() {
-    const target = modelTarget();
-    if (!target) return;
-    rememberTarget(target);
-    document.querySelectorAll('a[href]').forEach(anchor => {
-      const match = new URL(anchor.href, location.href).pathname.match(/^\/images\/(\d+)/i);
-      if (match) addImageId(match[1], target);
-    });
+  function rememberTarget(target) {
+    if (target) send({ type: 'remember-tab-target', target });
   }
 
-  function captureCurrentRoute() {
+  function recordImageId(id, target) {
+    const normalized = String(id);
+    if (!/^\d+$/.test(normalized)) return;
+    const key = `${target?.modelId || 'tab'}:${target?.modelVersionId || 'all'}:${normalized}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    send({ type: 'collect-image-id', id: normalized, target });
+  }
+
+  function inspectAnchor(anchor, target) {
+    if (!(anchor instanceof HTMLAnchorElement)) return;
+    try {
+      const url = new URL(anchor.getAttribute('href'), location.href);
+      if (url.origin !== location.origin) return;
+      const match = url.pathname.match(/^\/images\/(\d+)/i);
+      if (match) recordImageId(match[1], target);
+    } catch (_) {
+      // Ignore malformed page links.
+    }
+  }
+
+  function inspectRoot(root, target) {
+    if (root instanceof HTMLAnchorElement) inspectAnchor(root, target);
+    if (root.querySelectorAll) {
+      for (const anchor of root.querySelectorAll('a[href]')) inspectAnchor(anchor, target);
+    }
+  }
+
+  function scheduleRoots() {
+    if (scanTimer) return;
+    scanTimer = window.setTimeout(() => {
+      scanTimer = 0;
+      const target = modelTarget();
+      if (!target) { roots.clear(); return; }
+      for (const root of roots) inspectRoot(root, target);
+      roots.clear();
+    }, 120);
+  }
+
+  const observer = new MutationObserver(mutations => {
+    for (const mutation of mutations) {
+      if (mutation.type === 'attributes') roots.add(mutation.target);
+      for (const node of mutation.addedNodes || []) roots.add(node);
+    }
+    if (roots.size) scheduleRoots();
+  });
+  observer.observe(document.documentElement, {
+    subtree: true,
+    childList: true,
+    attributes: true,
+    attributeFilter: ['href'],
+  });
+
+  function captureRoute() {
+    const route = location.pathname + location.search;
+    if (route === lastRoute) return;
+    lastRoute = route;
     const target = modelTarget();
     if (target) {
       rememberTarget(target);
-      collectLinks();
+      inspectRoot(document, target);
       return;
     }
-    const match = location.pathname.match(/^\/images\/(\d+)/i);
-    if (match) addImageId(match[1]);
+    const imageMatch = location.pathname.match(/^\/images\/(\d+)/i);
+    if (imageMatch) recordImageId(imageMatch[1], null);
   }
 
   document.addEventListener('click', event => {
     const anchor = event.target.closest?.('a[href]');
-    if (!anchor) return;
-    const match = new URL(anchor.href, location.href).pathname.match(/^\/images\/(\d+)/i);
-    if (match) addImageId(match[1], modelTarget());
+    if (anchor) inspectAnchor(anchor, modelTarget());
   }, true);
 
-  const observer = new MutationObserver(collectLinks);
-  observer.observe(document.documentElement, { subtree: true, childList: true, attributes: true, attributeFilter: ['href'] });
-  let lastRoute = '';
-  setInterval(() => {
+  let lastSearch = location.pathname + location.search;
+  window.setInterval(() => {
     const route = location.pathname + location.search;
-    if (route !== lastRoute) {
-      lastRoute = route;
-      captureCurrentRoute();
-    } else if (/\/models\//.test(route)) collectLinks();
-  }, 700);
-  captureCurrentRoute();
+    if (route !== lastSearch) {
+      lastSearch = route;
+      captureRoute();
+    }
+  }, 500);
+  captureRoute();
 })();

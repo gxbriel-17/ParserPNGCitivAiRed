@@ -13,12 +13,20 @@ if not exist "%REPO_DIR%\civit_image_downloader.py" (
 
 if not exist "%VENV_PY%" (
   echo Creating Python virtual environment...
-  py -3 -m venv "%REPO_DIR%\.venv"
+  py -3.12 -m venv "%REPO_DIR%\.venv"
   if errorlevel 1 (
-    echo Python 3 could not create the environment. Install Python 3 and try again.
+    echo Python 3.12 could not create the environment. Install Python 3.12 and try again.
     pause
     exit /b 1
   )
+)
+
+"%VENV_PY%" -c "import sys; sys.exit(0 if sys.version_info[:2] == (3, 12) else 1)"
+if errorlevel 1 (
+  echo The existing virtual environment does not use Python 3.12.
+  echo Remove CivitAI_Image_grabber_upstream\.venv and run this launcher again.
+  pause
+  exit /b 1
 )
 
 set "LOCK_FILE=%REPO_DIR%\requirements.lock.txt"

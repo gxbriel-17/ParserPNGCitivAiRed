@@ -15,6 +15,8 @@ def detect_image_format(header: bytes) -> str | None:
         return "webp"
     if len(header) >= 12 and header[4:8] == b"ftyp" and header[8:12] in (b"avif", b"avis"):
         return "avif"
+    if header.startswith((b"GIF87a", b"GIF89a")):
+        return "gif"
     return None
 
 
@@ -31,6 +33,21 @@ def validate_image_file(path: Path) -> tuple[bool, str]:
     if fmt is None:
         return False, "invalid_magic_bytes"
     return True, fmt
+
+
+def validate_video_file(path: Path) -> tuple[bool, str]:
+    """Check basic MP4/WebM container signatures for the vendored engine's video mode."""
+    if not path.is_file():
+        return False, "file_missing"
+    if path.stat().st_size <= 0:
+        return False, "empty_file"
+    with path.open("rb") as file:
+        header = file.read(16)
+    if len(header) >= 12 and header[4:8] == b"ftyp":
+        return True, "mp4"
+    if header.startswith(b"\x1a\x45\xdf\xa3"):
+        return True, "webm"
+    return False, "invalid_video_signature"
 
 
 def atomic_write_bytes(target: Path, data: bytes) -> str:

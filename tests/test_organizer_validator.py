@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 
 from core.organizer import GroupManifest, ManifestItem, post_group_dir, sanitize_segment
-from core.validator import atomic_write_bytes, detect_image_format, validate_image_file
+from core.validator import atomic_write_bytes, detect_image_format, validate_image_file, validate_video_file
 
 
 class TestOrganizerAndValidator(unittest.TestCase):
@@ -13,6 +13,7 @@ class TestOrganizerAndValidator(unittest.TestCase):
         self.assertEqual(detect_image_format(b"\xff\xd8\xff\xe0xxxx"), "jpeg")
         self.assertEqual(detect_image_format(b"RIFF1234WEBP"), "webp")
         self.assertEqual(detect_image_format(b"\x00\x00\x00\x1cftypavif"), "avif")
+        self.assertEqual(detect_image_format(b"GIF89a"), "gif")
         self.assertIsNone(detect_image_format(b"<html>error</html>"))
 
     def test_atomic_write_and_validate(self):
@@ -29,6 +30,12 @@ class TestOrganizerAndValidator(unittest.TestCase):
             ok_bad, reason = validate_image_file(bad)
             self.assertFalse(ok_bad)
             self.assertEqual(reason, "invalid_magic_bytes")
+
+    def test_video_container_signature(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "clip.mp4"
+            path.write_bytes(b"\x00\x00\x00\x18ftypisom")
+            self.assertEqual(validate_video_file(path), (True, "mp4"))
 
     def test_post_group_dir_and_manifest(self):
         with tempfile.TemporaryDirectory() as tmp:
