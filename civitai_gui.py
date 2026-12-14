@@ -169,8 +169,27 @@ class CivitaiGui:
             return False
 
     def _build_ui(self) -> None:
-        outer = ttk.Frame(self.root, padding=16)
-        outer.pack(fill="both", expand=True)
+        self.root.minsize(850, 650)
+
+        bottom_bar = ttk.Frame(self.root, padding=(16, 6, 16, 12))
+        bottom_bar.pack(side="bottom", fill="x")
+
+        scroll_container = ttk.Frame(self.root)
+        scroll_container.pack(side="top", fill="both", expand=True)
+
+        canvas = tk.Canvas(scroll_container, highlightthickness=0)
+        v_scroll = ttk.Scrollbar(scroll_container, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=v_scroll.set)
+        v_scroll.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+
+        outer = ttk.Frame(canvas, padding=(16, 12, 16, 12))
+        canvas_window = canvas.create_window((0, 0), window=outer, anchor="nw")
+
+        outer.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(canvas_window, width=e.width))
+        canvas.bind_all("<MouseWheel>", lambda e: canvas.yview_scroll(int(-1 * (e.delta / 120)), "units"))
+
         ttk.Label(outer, text="Civitai Gallery Downloader", font=("Segoe UI", 17, "bold")).pack(anchor="w")
         ttk.Label(outer, text="Вставь ссылку на модель, выбери фильтры и папку. Изображения сохраняются в исходном качестве; ZIP создаётся по отмеченной галочке.", wraplength=700).pack(anchor="w", pady=(4, 12))
 
@@ -287,8 +306,8 @@ class CivitaiGui:
         ttk.Checkbutton(extra, text="Создавать ZIP-архив после загрузки", variable=self.create_zip_var).pack(anchor="w", pady=(2, 0))
         ttk.Label(extra, text="Фильтр пола условный: пропускает изображения без явных маркеров пола, но убирает промпты с маркерами противоположного пола.", wraplength=700).pack(anchor="w", pady=(3, 0))
 
-        actions = ttk.Frame(outer)
-        actions.pack(fill="x", pady=(0, 8))
+        actions = ttk.Frame(bottom_bar)
+        actions.pack(fill="x", pady=(0, 6))
         self.start_button = ttk.Button(actions, command=self._start)
         self.start_button.pack(side="left")
         self.create_zip_var.trace_add("write", self._update_start_button_text)
@@ -297,15 +316,15 @@ class CivitaiGui:
         self.stop_button.pack(side="left", padx=7)
         ttk.Button(actions, text="Открыть папку", command=self._open_output).pack(side="right")
 
-        progress_row = ttk.Frame(outer)
+        progress_row = ttk.Frame(bottom_bar)
         progress_row.pack(fill="x", pady=(2, 3))
         self.progress_bar = ttk.Progressbar(progress_row, mode="indeterminate", length=300)
         self.progress_bar.pack(side="left", fill="x", expand=True)
         ttk.Label(progress_row, textvariable=self.progress_text_var, width=32, anchor="e").pack(side="left", padx=(8, 0))
-        ttk.Label(outer, textvariable=self.status_var, wraplength=640).pack(anchor="w", pady=(0, 3))
-        ttk.Label(outer, textvariable=self.count_var).pack(anchor="w", pady=(0, 5))
-        self.log = scrolledtext.ScrolledText(outer, height=16, state="disabled", wrap="word", font=("Consolas", 9))
-        self.log.pack(fill="both", expand=True)
+        ttk.Label(bottom_bar, textvariable=self.status_var, wraplength=640).pack(anchor="w", pady=(0, 3))
+        ttk.Label(bottom_bar, textvariable=self.count_var).pack(anchor="w", pady=(0, 5))
+        self.log = scrolledtext.ScrolledText(bottom_bar, height=8, state="disabled", wrap="word", font=("Consolas", 9))
+        self.log.pack(fill="x", expand=False)
         self.log.tag_configure("error", foreground="#c62828")
         self.log.tag_configure("skip", foreground="#ef6c00")
         self.log.tag_configure("ok", foreground="#2e7d32")
