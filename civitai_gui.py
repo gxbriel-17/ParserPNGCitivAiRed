@@ -15,6 +15,7 @@ from tkinter import filedialog, messagebox, scrolledtext, ttk
 from urllib.parse import unquote, urlparse
 
 from core.civitai_url import parse_civitai_model_url
+from core.blocklist import BlocklistConfig
 from core.contracts import FilterPolicy, JobSpec
 from core.downloader_args import build_downloader_args
 from core.http_security import CivitaiApiRedirectHandler
@@ -192,7 +193,13 @@ class CivitaiGui:
         self._update_folder_preview()
 
         ttk.Label(outer, text="API key (необязательно; без него API может ограничить выдачу публичным уровнем)").pack(anchor="w")
-        ttk.Entry(outer, textvariable=self.api_key_var, show="•").pack(fill="x", pady=(3, 9))
+        api_row = ttk.Frame(outer)
+        api_row.pack(fill="x", pady=(3, 9))
+        self.api_key_entry = ttk.Entry(api_row, textvariable=self.api_key_var, show="•")
+        self.api_key_entry.pack(side="left", fill="x", expand=True)
+        self.api_key_visible = False
+        self.api_key_toggle_btn = ttk.Button(api_row, text="Показать", width=10, command=self._toggle_api_key)
+        self.api_key_toggle_btn.pack(side="left", padx=(6, 0))
 
         options = ttk.Frame(outer)
         options.pack(fill="x", pady=(0, 10))
@@ -259,14 +266,17 @@ class CivitaiGui:
         erow2.pack(fill="x", pady=2)
         ttk.Label(erow2, text="Есть в промпте").pack(side="left")
         ttk.Entry(erow2, textvariable=self.include_words_var, width=22).pack(side="left", fill="x", expand=True, padx=(6, 12))
-        ttk.Label(erow2, text="Исключить слова").pack(side="left")
+        ttk.Label(erow2, text="Исключить слова (через запятую)").pack(side="left")
         ttk.Entry(erow2, textvariable=self.exclude_words_var, width=22).pack(side="left", fill="x", expand=True, padx=6)
 
+        bl_row = ttk.Frame(extra)
+        bl_row.pack(fill="x", pady=(2, 0))
         ttk.Checkbutton(
-            extra,
-            text="Пропускать нежелательные промпты: buzz, мужчины, futa/trap, furry, анатомия, гротеск",
+            bl_row,
+            text="Пропускать нежелательные промпты (чёрный список)",
             variable=self.skip_buzz_var,
-        ).pack(anchor="w", pady=(2, 0))
+        ).pack(side="left")
+        ttk.Button(bl_row, text="Редактор чёрного списка...", command=self._open_blocklist_editor).pack(side="right")
         ttk.Label(
             extra,
             text="Проверяются известные варианты тегов в промпте каждого кадра; отсутствие промпта само по себе не является причиной пропуска.",
@@ -296,6 +306,9 @@ class CivitaiGui:
         ttk.Label(outer, textvariable=self.count_var).pack(anchor="w", pady=(0, 5))
         self.log = scrolledtext.ScrolledText(outer, height=16, state="disabled", wrap="word", font=("Consolas", 9))
         self.log.pack(fill="both", expand=True)
+        self.log.tag_configure("error", foreground="#c62828")
+        self.log.tag_configure("skip", foreground="#ef6c00")
+        self.log.tag_configure("ok", foreground="#2e7d32")
 
     def _paste_url(self) -> None:
         try:
@@ -704,9 +717,181 @@ class CivitaiGui:
         else:
             self.progress_text_var.set(f"Скачано {downloaded} новых")
 
+    def _toggle_api_key(self) -> None:
+        self.api_key_visible = not self.api_key_visible
+        self.api_key_entry.configure(show="" if self.api_key_visible else "•")
+        self.api_key_toggle_btn.configure(text="Скрыть" if self.api_key_visible else "Показать")
+
+    def _blocklist_paths(self) -> tuple[Path, Path]:
+        cat_path = SETTINGS.parent / "prompt_blocklist_categories.json"
+        flat_path = REPO_DIR / "prompt_blocklist.json"
+        return cat_path, flat_path
+
+    def _open_blocklist_editor(self) -> None:
+        cat_path, flat_path = self._blocklist_paths()
+        config = BlocklistConfig.load(cat_path, fallback_flat_path=flat_path)
+
+        win = tk.Toplevel(self.root)
+        win.title("Редактор чёрного списка промптов")
+        win.geometry("760x520")
+        win.transient(self.root)
+        win.grab_set()
+
+        top = ttk.Frame(win, padding=10)
+        top.pack(fill="both", expand=True)
+
+        ttk.Label(
+            top,
+            text="Категории и слова проверяются по границам слов (учитываются _ , - , пробелы и регистр). Отсутствие промпта не вызывает пропуск.",
+            wraplength=720,
+        ).pack(anchor="w", pady=(0, 8))
+
+        search_row = ttk.Frame(top)
+        search_row.pack(fill="x", pady=(0, 8))
+        ttk.Label(search_row, text="Поиск:").pack(side="left")
+        search_var = tk.StringVar()
+        ttk.Entry(search_row, textvariable=search_var).pack(side="left", fill="x", expand=True, padx=(6, 12))
+
+        body = ttk.Frame(top)
+        body.pack(fill="both", expand=True)
+
+        left = ttk.Frame(body, width=240)
+        left.pack(side="left", fill="y", padx=(0, 10))
+        ttk.Label(left, text="Категории").pack(anchor="w")
+        cat_list = tk.Listbox(left, exportselection=False, width=28)
+        cat_list.pack(fill="both", expand=True, pady=(4, 6))
+
+        cat_btns = ttk.Frame(left)
+        cat_btns.pack(fill="x")
+        cat_enabled_var = tk.BooleanVar(value=True)
+        cat_chk = ttk.Checkbutton(cat_btns, text="Активна", variable=cat_enabled_var)
+        cat_chk.pack(side="left")
+
+        new_cat_row = ttk.Frame(left)
+        new_cat_row.pack(fill="x", pady=(6, 0))
+        new_cat_var = tk.StringVar()
+        ttk.Entry(new_cat_row, textvariable=new_cat_var, width=16).pack(side="left", fill="x", expand=True)
+
+        right = ttk.Frame(body)
+        right.pack(side="left", fill="both", expand=True)
+        ttk.Label(right, text="Слова в категории").pack(anchor="w")
+        word_list = tk.Listbox(right, exportselection=False)
+        word_list.pack(fill="both", expand=True, pady=(4, 6))
+
+        word_row = ttk.Frame(right)
+        word_row.pack(fill="x")
+        new_word_var = tk.StringVar()
+        ttk.Entry(word_row, textvariable=new_word_var).pack(side="left", fill="x", expand=True, padx=(0, 6))
+
+        def current_cat_index() -> int | None:
+            sel = cat_list.curselection()
+            return int(sel[0]) if sel else None
+
+        def refresh_categories(select_idx: int = 0) -> None:
+            cat_list.delete(0, "end")
+            for c in config.categories:
+                prefix = "[✓] " if c.enabled else "[ ] "
+                cat_list.insert("end", f"{prefix}{c.name} ({len(c.words)})")
+            if config.categories:
+                idx = min(select_idx, len(config.categories) - 1)
+                cat_list.selection_set(idx)
+                refresh_words()
+
+        def refresh_words(*_args) -> None:
+            word_list.delete(0, "end")
+            idx = current_cat_index()
+            if idx is None or idx >= len(config.categories):
+                return
+            cat = config.categories[idx]
+            cat_enabled_var.set(cat.enabled)
+            q = search_var.get().strip().lower()
+            for w in cat.words:
+                if not q or q in w.lower():
+                    word_list.insert("end", w)
+
+        def on_toggle_cat() -> None:
+            idx = current_cat_index()
+            if idx is None:
+                return
+            config.categories[idx].enabled = cat_enabled_var.get()
+            refresh_categories(idx)
+
+        def on_add_cat() -> None:
+            name = new_cat_var.get().strip()
+            if not name:
+                return
+            config.add_category(name)
+            new_cat_var.set("")
+            refresh_categories(len(config.categories) - 1)
+
+        def on_add_word() -> None:
+            idx = current_cat_index()
+            if idx is None:
+                return
+            w = new_word_var.get().strip()
+            if w and config.add_word(config.categories[idx].name, w):
+                new_word_var.set("")
+                refresh_categories(idx)
+
+        def on_remove_word() -> None:
+            idx = current_cat_index()
+            wsel = word_list.curselection()
+            if idx is None or not wsel:
+                return
+            word = word_list.get(wsel[0])
+            config.remove_word(config.categories[idx].name, word)
+            refresh_categories(idx)
+
+        def on_import() -> None:
+            p = filedialog.askopenfilename(title="Импорт чёрного списка", filetypes=[("JSON", "*.json")])
+            if not p:
+                return
+            loaded = BlocklistConfig.load(Path(p))
+            config.categories = loaded.categories
+            refresh_categories(0)
+
+        def on_export() -> None:
+            p = filedialog.asksaveasfilename(title="Экспорт чёрного списка", defaultextension=".json", filetypes=[("JSON", "*.json")])
+            if not p:
+                return
+            config.save(Path(p))
+
+        def on_save() -> None:
+            config.save(cat_path)
+            config.sync_flat_blocklist(flat_path)
+            self._append_log(f"Чёрный список сохранён: {len(config.active_words())} активных слов.")
+            win.destroy()
+
+        cat_chk.configure(command=on_toggle_cat)
+        cat_list.bind("<<ListboxSelect>>", refresh_words)
+        search_var.trace_add("write", refresh_words)
+        ttk.Button(new_cat_row, text="+ Категория", command=on_add_cat).pack(side="left", padx=(6, 0))
+        ttk.Button(word_row, text="Добавить", command=on_add_word).pack(side="left", padx=(0, 6))
+        ttk.Button(word_row, text="Удалить", command=on_remove_word).pack(side="left")
+
+        footer = ttk.Frame(top)
+        footer.pack(fill="x", pady=(10, 0))
+        ttk.Button(footer, text="Импорт JSON...", command=on_import).pack(side="left")
+        ttk.Button(footer, text="Экспорт JSON...", command=on_export).pack(side="left", padx=(6, 0))
+        ttk.Button(footer, text="Отмена", command=win.destroy).pack(side="right")
+        ttk.Button(footer, text="Сохранить", command=on_save).pack(side="right", padx=(0, 6))
+
+        refresh_categories(0)
+
     def _append_log(self, line: str) -> None:
+        low = line.lower()
+        tag = None
+        if any(k in low for k in ("ошибка", "error", "traceback", "failed")):
+            tag = "error"
+        elif any(k in low for k in ("пропущ", "skip", "blocked")):
+            tag = "skip"
+        elif any(k in low for k in ("скачан", "готов", "сохранён", "created")):
+            tag = "ok"
         self.log.configure(state="normal")
-        self.log.insert("end", line + "\n")
+        if tag:
+            self.log.insert("end", line + "\n", tag)
+        else:
+            self.log.insert("end", line + "\n")
         line_count = int(self.log.index("end-1c").split(".")[0])
         if line_count > 2000:
             self.log.delete("1.0", f"{line_count - 1500}.0")
