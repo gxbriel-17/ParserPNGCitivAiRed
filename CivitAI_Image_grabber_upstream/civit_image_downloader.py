@@ -387,6 +387,9 @@ class CivitaiDownloader:
         self.base_url: str = BASE_API_URL
         self.headers: Dict[str, str] = DEFAULT_HEADERS
         self.semaphore: Semaphore = Semaphore(self.semaphore_limit)
+        self._api_rate_lock: Lock = Lock()
+        self._last_api_request_ts: float = 0.0
+        self._api_min_interval: float = 0.6
         self._client: Optional[httpx.AsyncClient] = None
 
         # --- State and Tracking ---
@@ -1329,6 +1332,13 @@ class CivitaiDownloader:
         if url in self.visited_api_urls: return None
         client = await self._get_client(); self.logger.debug(f"Fetching API page: {url}")
         try:
+            async with self._api_rate_lock:
+                loop = asyncio.get_running_loop()
+                now = loop.time()
+                wait_for = self._api_min_interval - (now - self._last_api_request_ts)
+                if wait_for > 0:
+                    await asyncio.sleep(wait_for)
+                self._last_api_request_ts = loop.time()
             async with self.semaphore: response = await client.get(url, headers=_optional_api_headers())
 
             # Handle non-retryable client errors (4xx)
