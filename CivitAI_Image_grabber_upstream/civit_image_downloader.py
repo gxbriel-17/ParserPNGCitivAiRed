@@ -1341,6 +1341,10 @@ class CivitaiDownloader:
                 self._last_api_request_ts = loop.time()
             async with self.semaphore: response = await client.get(url, headers=_optional_api_headers())
 
+            if response.status_code == 429:
+                self._api_min_interval = min(self._api_min_interval * 1.5, 3.0)
+                self.logger.info(f"API rate limit hit (429); adjusted API interval to {self._api_min_interval:.2f}s")
+
             # Handle non-retryable client errors (4xx)
             if 400 <= response.status_code < 500 and response.status_code not in RETRYABLE_STATUS_CODES:
                 self.visited_api_urls.add(url)
