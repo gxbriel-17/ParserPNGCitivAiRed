@@ -14,14 +14,31 @@
   #status { min-height: 40px; margin-top: 10px; white-space: pre-wrap; }
 </style>
 <h1>Civitai Gallery PNG Saver</h1>
-<p>Собирает список галереи через Civitai API. ID изображений из просмотренных каруселей добавляются к списку. Файлы сохраняются напрямую через менеджер загрузок браузера, без сборки ZIP в памяти.</p>
+<p>Собирает подтверждённые кадры Gallery через Civitai API. Изображения из DOM и рекомендаций не добавляются. Файлы сохраняются через менеджер загрузок браузера.</p>
 <p class="pin-hint">Чтобы закрепить значок: нажмите пазл в панели браузера и рядом с Civitai Gallery PNG Saver нажмите булавку.</p>
 <input id="token" type="password" autocomplete="off" placeholder="Civitai API key" aria-label="Civitai API key">
 <button id="save-token" class="secondary">Сохранить ключ в этом браузере</button>
+<details>
+  <summary>Чёрный список авторов</summary>
+  <p>Исключает аккаунты целиком. JSON можно перенести в Desktop.</p>
+  <label><input id="author-enabled" type="checkbox"> Включить</label>
+  <label><input id="author-unknown" type="checkbox"> Разрешать неизвестных авторов</label>
+  <input id="author-search" placeholder="Поиск автора">
+  <p id="author-count"></p>
+  <div id="author-list" style="max-height:130px;overflow:auto"></div>
+  <textarea id="author-input" rows="3" placeholder="Username, URL профиля или ID"></textarea>
+  <button id="author-add" class="secondary">Добавить</button>
+  <input id="author-file" type="file" accept=".json,.txt">
+  <button id="author-export" class="secondary">Экспорт JSON</button>
+  <button id="author-save">Сохранить список</button>
+  <p id="author-status"></p>
+</details>
 <button id="scan" class="secondary">Посчитать всю галерею модели</button>
 <button id="download">Скачать изображения в папку браузера</button>
 <button id="cancel-downloads" class="secondary">Отменить очередь загрузки</button>
 <button id="clear" class="secondary">Очистить список</button>
 <p id="status">Прогресс сбора сохраняется, даже если закрыть это окно.</p>
+<script src="gallery-policy.js"></script>
+<script src="author-editor.js"></script>
 <script src="popup.js"></script>
 </html>

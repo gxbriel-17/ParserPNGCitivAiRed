@@ -37,6 +37,7 @@ function showState(state) {
   if (state.error) status.textContent = `Собрано ${state.count || 0}; ошибка: ${state.error}. Нажмите «Посчитать…», чтобы продолжить.`;
   else if (state.done) status.textContent = `Список готов: разрешено ${state.count} изображений из ${state.apiItemsCount || 0}. Неизвестный рейтинг: ${state.ratingUnknownCount || 0}; prompt MATCH: ${state.promptMatchCount || 0}; NO_MATCH: ${state.promptNoMatchCount || 0}; NOT_EVALUABLE: ${state.promptNotEvaluableCount || 0}. Страниц API: ${state.page}.`;
   else status.textContent = `Собрано ${state.count || 0}, обработано страниц API: ${state.page || 0}. Сбор идёт в фоне.`;
+  if (state.integrityCounts) status.textContent += `\nПроверка Gallery: ${JSON.stringify(state.integrityCounts)}`;
 }
 
 function showDownloadState(state) {
@@ -107,47 +108,10 @@ function extFromUrl(raw) {
   return new URL(raw).pathname.match(/\.(png|jpe?g|webp|avif|gif)(?:$|\/)/i)?.[1]?.toLowerCase().replace('jpeg', 'jpg') || 'img';
 }
 
-async function imageById(id, token) {
-  const url = new URL('https://civitai.com/api/v1/images');
-  url.searchParams.set('imageId', String(id));
-  url.searchParams.set('limit', '1');
-  url.searchParams.set('browsingLevel', '31');
-  url.searchParams.set('withMeta', 'true');
-  let lastError;
-  for (let attempt = 0; attempt < 5; attempt++) {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 20000);
-    try {
-      const response = await fetch(url, { headers: { Authorization: `Bearer ${token}` }, signal: controller.signal, redirect: 'error' });
-      if (response.ok) {
-        const data = await response.json();
-        const image = data.items?.find(item => String(item.id) === String(id) && item.type === 'image');
-        if (!image?.url) throw new Error('API не вернул URL изображения');
-        return image;
-      }
-      const error = new Error(`API HTTP ${response.status}`);
-      error.status = response.status;
-      if (response.status !== 429 && response.status < 500) throw error;
-      lastError = error;
-      await response.body?.cancel();
-      const rawRetry = response.headers.get('Retry-After');
-      const seconds = Number(rawRetry);
-      const dateWait = Date.parse(rawRetry || '') - Date.now();
-      const delay = rawRetry && Number.isFinite(seconds) ? seconds * 1000 : rawRetry && Number.isFinite(dateWait) ? Math.max(0, dateWait) : Math.min(8000, 500 * (2 ** attempt)) * (0.8 + Math.random() * 0.4);
-      if (attempt < 4) await new Promise(resolve => setTimeout(resolve, Math.min(30000, delay)));
-    } catch (error) {
-      if (error.status && error.status !== 429 && error.status < 500) throw error;
-      lastError = error;
-      if (attempt < 4) await new Promise(resolve => setTimeout(resolve, Math.min(8000, 500 * (2 ** attempt)) * (0.8 + Math.random() * 0.4)));
-    } finally { clearTimeout(timeout); }
-  }
-  throw lastError || new Error('API не ответил после повторов.');
-}
-
 document.getElementById('download').addEventListener('click', async () => {
   try {
     currentTarget = await activeTarget();
-    const token = await getToken();
+    await getToken();
     let result = await chrome.runtime.sendMessage({ type: 'scan-state', target: currentTarget });
     if (!result?.ok) throw new Error(result?.error || 'Не удалось прочитать прогресс.');
     if (!result.state?.done) {
@@ -160,15 +124,6 @@ document.getElementById('download').addEventListener('click', async () => {
     const apiResult = await chrome.runtime.sendMessage({ type: 'get-images', target: currentTarget });
     if (!apiResult?.ok) throw new Error(apiResult?.error || 'Не удалось прочитать список изображений.');
     const records = new Map((apiResult.images || []).filter(image => image.url).map(image => [String(image.id), image]));
-    const collected = await chrome.runtime.sendMessage({ type: 'get-collected-ids', target: currentTarget });
-    if (!collected?.ok) throw new Error(collected?.error || 'Не удалось прочитать ID просмотренных каруселей.');
-    const extraIds = (collected.ids || []).filter(id => !records.has(String(id)));
-    const errors = [];
-    for (let i = 0; i < extraIds.length; i++) {
-      status.textContent = `Уточняю ID просмотренных каруселей: ${i + 1}/${extraIds.length}…`;
-      try { records.set(String(extraIds[i]), await imageById(extraIds[i], token)); }
-      catch (error) { errors.push(`${extraIds[i]}: ${error.message}`); }
-    }
     const images = [...records.values()];
     if (!images.length) throw new Error('API не вернул ни одного изображения. Очередь не создана.');
     const modelFolder = `CivitaiGallery/model-${currentTarget.modelId}${currentTarget.modelVersionId ? `-v${currentTarget.modelVersionId}` : ''}`;
@@ -185,7 +140,6 @@ document.getElementById('download').addEventListener('click', async () => {
     const queued = await chrome.runtime.sendMessage({ type: 'enqueue-downloads', target: currentTarget, items });
     if (!queued?.ok) throw new Error(queued?.error || 'Не удалось создать очередь загрузки.');
     showDownloadState(queued.state);
-    if (errors.length) status.textContent += ` Не удалось разрешить ${errors.length} ID; первый: ${errors[0]}`;
   } catch (error) { status.textContent = error.message; }
 });
 

@@ -36,4 +36,7 @@ jobs:
           node --check background.js
           node --check content.js
           node --check popup.js
+          node --check gallery-policy.js
+          node --check author-editor.js
           node tests/test_extension_policy.js
+          node tests/test_gallery_policy.js

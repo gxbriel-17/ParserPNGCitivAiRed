@@ -26,6 +26,9 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 from core.validator import validate_image_file, validate_video_file
+from core.gallery_integrity import (
+    author_path, author_rejection, gallery_rejection, init_provenance, load_authors, provenance, record_provenance,
+)
 
 # Color Code
 RED = "\033[91m"
@@ -361,6 +364,16 @@ class CivitaiDownloader:
         """Initializes the downloader with configuration and database connection."""
         self.args = args
         self.logger = logging.getLogger('CivitaiDownloader')
+        self.author_config = load_authors()
+        self.author_config_path = author_path()
+        self._author_config_stamp = None
+        prompt_path = Path(__file__).with_name("prompt_blocklist.json")
+        self.prompt_blocklist = DEFAULT_PROMPT_BLOCKLIST
+        if prompt_path.is_file():
+            words = json.loads(prompt_path.read_text(encoding="utf-8"))
+            if not isinstance(words, list) or not all(isinstance(word, str) for word in words):
+                raise ValueError("Invalid prompt_blocklist.json")
+            self.prompt_blocklist = tuple(words)
         self._interactive_mode_flag = self.args.mode is None
 
         # --- Configuration ---
@@ -461,6 +474,7 @@ class CivitaiDownloader:
 
             # Issue #58: Migrate database to add target tracking
             self._migrate_database_add_target_tracking(cursor)
+            init_provenance(self.db_conn)
 
             self.db_conn.commit()
             self.logger.debug("Database schema initialized successfully (Relational Tags).")
@@ -688,7 +702,7 @@ class CivitaiDownloader:
         per page reduces the number of pagination requests and therefore the
         chance that transient 50x/DNS failures stop long username runs early.
         """
-        query_params = {"limit": IMAGE_API_LIMIT}
+        query_params = {"limit": IMAGE_API_LIMIT, "withMeta": "true"}
         query_params.update({key: value for key, value in params.items() if value is not None})
         return f"{self.base_url}?{urlencode(query_params)}"
 
@@ -912,26 +926,34 @@ class CivitaiDownloader:
             elif self.args.gallery_nsfw != "Account":
                 params["nsfw"] = self.args.gallery_nsfw
 
-            page = await self._fetch_api_page(self._image_api_url(**params))
-            if not page:
-                self.logger.warning(f"Could not inspect Gallery carousel post {post_id}; keeping downloaded frames.")
-                continue
-            post_items = [
-                item for item in page.get("items", [])
-                if item.get("type") != "video"
-                and (item.get("postId") is None or str(item.get("postId")) == post_id)
-            ]
-            if not post_items:
-                continue
-            extra_api_items += len(post_items)
-            self.logger.info(f"Carousel post {post_id}: found {len(post_items)} eligible Gallery frames.")
-            await self._process_api_items(
-                post_items,
-                staging_dir,
-                mode_specific_info=mode_specific_info,
-                parent_result_key=context,
-            )
+            carousel_info = {**mode_specific_info, "_requested_post_id": post_id, "_source_kind": "carousel",
+                             "_scope_version_ids": list(mode_specific_info.get("_post_versions", {}).get(post_id, []))}
+            url = self._image_api_url(**params)
+            seen_pages = set()
+            while url:
+                if url in seen_pages:
+                    raise RuntimeError(f"Carousel cursor loop: {post_id}")
+                seen_pages.add(url)
+                page = await self._fetch_api_page(url)
+                if not page:
+                    raise RuntimeError(f"Could not inspect Gallery carousel post {post_id}")
+                post_items = page.get("items", [])
+                extra_api_items += len(post_items)
+                await self._process_api_items(post_items, staging_dir, carousel_info, context)
+                next_page = page.get("metadata", {}).get("nextPage")
+                url = self._validate_next_page(next_page) if next_page else None
+                if next_page and not url:
+                    raise RuntimeError(f"Invalid carousel cursor: {post_id}")
         return extra_api_items
+
+    def _log_gallery_integrity(self, context, info):
+        posts = {}
+        for item in info.get("gallery_items", []):
+            if item.get("postId"):
+                posts.setdefault(str(item["postId"]), set()).add(str(item["id"]))
+        carousels = sum(len(ids) > 1 for ids in posts.values())
+        self.logger.info("Gallery integrity %s: carousels=%s, counts=%s",
+                         context, carousels, info.get("integrity_counts", {}))
 
     async def _move_legacy_model_previews(self, target_dir: str) -> None:
         """Move previews from the old misleading Карусель/Версия path out of Gallery folders."""
@@ -1135,8 +1157,23 @@ class CivitaiDownloader:
         before_sleep=before_sleep_log(retry_logger, logging.WARNING),
         retry_error_callback=download_failed_after_retry
     )
+    def _current_author_config(self):
+        path = getattr(self, "author_config_path", None)
+        if path is not None:
+            try:
+                stamp = path.stat().st_mtime_ns
+            except FileNotFoundError:
+                stamp = 0
+            if stamp != self._author_config_stamp:
+                self.author_config = load_authors(path)
+                self._author_config_stamp = stamp
+        return self.author_config
+
     async def download_image(self, image_api_item: Dict[str, Any], base_output_path: str) -> Tuple[bool, Optional[str], Optional[str]]:
-        """Downloads a single image or video, detects extension, saves, with retries."""
+        """Download one image after rechecking its author."""
+        reason = author_rejection(image_api_item, self._current_author_config())
+        if reason:
+            return False, None, reason
         image_url = image_api_item.get('url')
         image_id = image_api_item.get('id')
         is_video = image_api_item.get('type') == 'video'
@@ -1486,6 +1523,43 @@ class CivitaiDownloader:
                 self.logger.debug(f"DEBUG - Prompt preview: {prompt_preview}...")
         gallery_items = mode_specific_info.get("gallery_items")
         if gallery_items is not None:
+            version_id = mode_specific_info.get("model_version_id")
+            version_ids = mode_specific_info.get("_scope_version_ids", [version_id] if version_id is not None else [])
+            target_type, _, target_id = (parent_result_key or "").partition(":")
+            counts = mode_specific_info.setdefault("integrity_counts", {})
+            seen = mode_specific_info.setdefault("_gallery_seen_ids", set())
+            accepted, records = [], []
+            result = self._get_result_entry(parent_result_key, model_id)
+            for item in items:
+                reason = gallery_rejection(item, version_ids, mode_specific_info.get("_requested_post_id"))
+                if not reason:
+                    reason = author_rejection(item, self._current_author_config())
+                if not reason and str(item["id"]) in seen:
+                    reason = "Duplicate gallery image"
+                source_count = "Carousel records" if mode_specific_info.get("_source_kind") == "carousel" else "Gallery records"
+                counts[source_count] = counts.get(source_count, 0) + 1
+                counts[reason or "Confirmed frames"] = counts.get(reason or "Confirmed frames", 0) + 1
+                if reason:
+                    if result:
+                        result["skipped_count"] = result.get("skipped_count", 0) + 1
+                    self.skipped_reasons_summary[reason] = self.skipped_reasons_summary.get(reason, 0) + 1
+                    if reason in ("Invalid postId", "Gallery scope mismatch", "Incomplete gallery metadata"):
+                        self.logger.warning("Rejected gallery image %s: %s", item.get("id") if isinstance(item, dict) else "?", reason)
+                    continue
+                seen.add(str(item["id"]))
+                accepted.append(item)
+                if item.get("postId") is not None:
+                    post_versions = mode_specific_info.setdefault("_post_versions", {})
+                    post_versions.setdefault(str(item["postId"]), set()).update(
+                        set(map(str, item.get("modelVersionIds", []))).intersection(map(str, version_ids))
+                    )
+                record = provenance(item, version_ids, target_type, target_id, "/api/v1/images")
+                record["source_kind"] = mode_specific_info.get("_source_kind", "gallery")
+                records.append(record)
+            if self.db_conn and records:
+                async with self.tracking_lock:
+                    record_provenance(self.db_conn, parent_result_key, self.quality, records)
+            items = accepted
             # Keep metadata for the whole API page, even when the download limit
             # stops scheduling partway through it. That lets the organizer know
             # that a downloaded image belongs to a multi-image post and use the
@@ -1519,6 +1593,9 @@ class CivitaiDownloader:
             if not image_id: continue
             should_skip, skip_reason = False, None
             item_target_dir = target_dir
+            author_reason = author_rejection(item, self._current_author_config())
+            if author_reason:
+                should_skip, skip_reason = True, author_reason
             # Skip videos if --no_videos flag is set
             if self.skip_videos and item.get('type') == 'video':
                 skip_reason = "Video skipped (--no_videos)"; should_skip = True
@@ -1527,14 +1604,14 @@ class CivitaiDownloader:
                 skip_reason = "Image skipped (--videos_only)"; should_skip = True
             result_entry = self._get_result_entry(parent_result_key, model_id)
             # Redownload Check
-            if self.allow_redownload == 2 and await self.check_if_image_downloaded(str(image_id), self.quality, context=parent_result_key):
+            if not should_skip and self.allow_redownload == 2 and await self.check_if_image_downloaded(str(image_id), self.quality, context=parent_result_key):
                 skip_reason = "Already tracked"; should_skip = True
                 if current_tag: # Update tags in DB if needed? Requires SELECT+UPDATE - skip for now. Pass.
                     pass # Simpler: Don't update tags on skipped items via this path.
             # Apply local filters before reserving a slot in the new-download limit.
-            item_matches_filters = self._item_matches_filters(item)
-            if not should_skip and not item_matches_filters:
-                skip_reason = "Local filters"
+            filter_reason = self._filter_rejection_reason(item) if not should_skip else None
+            if not should_skip and filter_reason:
+                skip_reason = filter_reason
                 should_skip = True
             if not should_skip and self.allow_redownload == 2:
                 if await self._adopt_existing_image(
@@ -1627,12 +1704,15 @@ class CivitaiDownloader:
             )
 
     def _item_matches_filters(self, item: Dict[str, Any]) -> bool:
+        return self._filter_rejection_reason(item) is None
+
+    def _filter_rejection_reason(self, item: Dict[str, Any]) -> Optional[str]:
         """Apply local filters (browsing_levels, resolution, orientation, reactions, meta, prompt words)."""
         browsing_levels_raw = getattr(self.args, "browsing_levels", None)
         if browsing_levels_raw:
             allowed_level_mask = self._gallery_browsing_level() or 0
             if not allowed_level_mask:
-                return False
+                return 'Unknown rating'
             raw_level = item.get("browsingLevel", item.get("nsfwLevel"))
             level_map = {
                 "none": 1, "pg": 1,
@@ -1649,7 +1729,7 @@ class CivitaiDownloader:
             else:
                 item_level = None
             if allowed_level_mask and (item_level is None or not (item_level & allowed_level_mask)):
-                return False
+                return 'Rating'
 
         try:
             width = int(item.get("width") or 0)
@@ -1662,20 +1742,20 @@ class CivitaiDownloader:
         min_w = getattr(self.args, "min_width", 0) or 0
         min_h = getattr(self.args, "min_height", 0) or 0
         if min_w and width < min_w:
-            return False
+            return 'Width'
         if min_h and height < min_h:
-            return False
+            return 'Height'
 
         orientation = getattr(self.args, "orientation", "any") or "any"
         if orientation != "any":
             if not width or not height:
-                return False
+                return 'Orientation'
             if orientation == "portrait" and not (height > width):
-                return False
+                return 'Orientation'
             elif orientation == "landscape" and not (width > height):
-                return False
+                return 'Orientation'
             elif orientation == "square" and abs(width - height) > max(width, height) * 0.05:
-                return False
+                return 'Orientation'
 
         min_reactions = getattr(self.args, "min_reactions", 0) or 0
         if min_reactions > 0:
@@ -1689,7 +1769,7 @@ class CivitaiDownloader:
                 except (TypeError, ValueError):
                     continue
             if total_reactions < min_reactions:
-                return False
+                return 'Reactions'
 
         require_meta = getattr(self.args, "require_meta", False)
         include_raw = getattr(self.args, "include_words", None) or ""
@@ -1699,7 +1779,7 @@ class CivitaiDownloader:
         if require_meta or include_raw.strip() or exclude_raw.strip() or skip_prompt_blacklist or gender_filter != "any":
             meta = extract_image_meta(item)
             if require_meta and (not meta or all(str(v).strip() == "" for v in meta.values())):
-                return False
+                return 'Missing metadata'
             prompt_text = str(meta.get("prompt", "") or "")
             # Some metadata exporters append the negative prompt to the prompt text.
             # Never reject an image just because a forbidden word is listed as something to avoid.
@@ -1708,26 +1788,26 @@ class CivitaiDownloader:
             if include_raw.strip():
                 inc_words = [w.strip() for w in include_raw.split(",") if w.strip()]
                 if inc_words and not all(_prompt_contains_any_term(prompt_lower, [word]) for word in inc_words):
-                    return False
+                    return 'Required prompt'
             exclude_terms = [w.strip() for w in exclude_raw.split(",") if w.strip()]
             if exclude_terms and _prompt_contains_any_term(prompt_lower, exclude_terms):
-                return False
+                return 'Excluded prompt'
             # "male gaze" describes a viewpoint/style and often appears on female-only art.
             # Remove that idiom before checking character-gender markers; other explicit male
             # markers (for example "1boy" or "male focus") still reject the image.
             character_prompt = re.sub(r"(?<!\w)male[\W_]+gaze(?!\w)", " ", prompt_lower)
-            if skip_prompt_blacklist and _prompt_contains_any_term(character_prompt, DEFAULT_PROMPT_BLOCKLIST):
-                return False
+            if skip_prompt_blacklist and _prompt_contains_any_term(character_prompt, getattr(self, "prompt_blocklist", DEFAULT_PROMPT_BLOCKLIST)):
+                return 'Prompt blacklist'
             female_markers = r"\b(1girl|2girls|3girls|multiple girls|girl|girls|1woman|2women|female|woman|women|lady|ladies|female focus|yuri)\b"
             male_markers = r"\b(1boy|2boys|3boys|multiple boys|boy|boys|1man|2men|male|man|men|guy|guys|male focus|bara|shota)\b"
             has_female = bool(re.search(female_markers, character_prompt))
             has_male = bool(re.search(male_markers, character_prompt))
             if gender_filter == "female_only" and has_male:
-                return False
+                return 'Gender prompt filter'
             elif gender_filter == "male_only" and has_female:
-                return False
+                return 'Gender prompt filter'
 
-        return True
+        return None
 
     async def _handle_single_download(self, item: Dict[str, Any], target_dir: str, current_tag: Optional[str] = None, parent_result_key: Optional[str] = None, model_id: Optional[int] = None) -> None:
         """Handles download, meta write, tracking, stats update for one item."""
@@ -1999,6 +2079,7 @@ class CivitaiDownloader:
                 result_entry["api_items"] = result_entry.get("api_items", 0) + extra_api_items
         await self._organize_model_gallery(target_dir, gallery_items, parent_result_key)
         await self._move_legacy_model_previews(target_dir)
+        self._log_gallery_integrity(parent_result_key, info)
         try:
             os.rmdir(staging_dir)
         except OSError:
@@ -2092,6 +2173,7 @@ class CivitaiDownloader:
             result_entry["api_items"] = result_entry.get("api_items", 0) + extra_api_items
         await self._organize_model_gallery(target_dir, gallery_items, parent_result_key)
         await self._move_legacy_model_previews(target_dir)
+        self._log_gallery_integrity(parent_result_key, gallery_mode_info)
         try:
             os.rmdir(staging_dir)
         except OSError:
@@ -3178,6 +3260,7 @@ class CivitaiDownloader:
 
         print("---------------------------------\n")
         self.logger.info(f"Run Stats Aggregated: Success={total_downloaded}, Skipped={total_skipped}, NoMeta={total_no_meta}, API Items={total_api_items}")
+        self.logger.info("Skip reasons: %s", self.skipped_reasons_summary)
 
     def _check_mismatched_arguments(self) -> None:
         """Logs warnings if CLI arguments conflict with the selected mode."""

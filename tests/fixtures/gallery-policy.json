@@ -1,0 +1,17 @@
+{
+  "input": "Alice, https://civitai.com/user/BOB; 12345\nalice",
+  "entries": [
+    {"kind": "username", "value": "alice"},
+    {"kind": "username", "value": "bob"},
+    {"kind": "id", "value": "12345"}
+  ],
+  "cases": [
+    {"item": {"id": 1, "type": "image", "url": "https://image.civitai.com/a", "postId": 7, "modelVersionIds": [42], "browsingLevel": 1, "username": "ALICE"}, "reason": "Author blocked"},
+    {"item": {"id": 2, "type": "image", "url": "https://image.civitai.com/b", "postId": 7, "modelVersionIds": [42], "browsingLevel": 1, "username": "other", "userId": 12345}, "reason": "Author blocked"},
+    {"item": {"id": 3, "type": "image", "url": "https://image.civitai.com/c", "postId": 8, "modelVersionIds": [42], "browsingLevel": 1, "username": "other", "userId": 99}, "reason": "Invalid postId"},
+    {"item": {"id": 4, "type": "image", "url": "https://image.civitai.com/d", "modelVersionIds": [42], "browsingLevel": 1}, "reason": "Invalid postId"},
+    {"item": {"id": 5, "type": "image", "url": "https://image.civitai.com/e", "postId": 7, "modelVersionIds": [99], "browsingLevel": 1}, "reason": "Gallery scope mismatch"},
+    {"item": {"id": 6, "type": "image", "url": "https://image.civitai.com/f", "postId": 7, "modelVersionIds": [42], "browsingLevel": 1}, "reason": "Unknown author"},
+    {"item": {"id": 7, "type": "image", "url": "https://image.civitai.com/g", "postId": 7, "modelVersionIds": [42], "browsingLevel": 1, "username": "other", "userId": 99}, "reason": null}
+  ]
+}

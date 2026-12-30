@@ -1,4 +1,9 @@
+if (typeof importScripts === 'function') importScripts('gallery-policy.js');
 const TOKEN_KEY = 'civitaiApiKey';
+const AUTHOR_KEY = 'authorBlacklist';
+async function getAuthorPolicy() {
+  return GalleryPolicy.config((await chrome.storage.local.get(AUTHOR_KEY))[AUTHOR_KEY]);
+}
 const activeScans = new Set();
 const activeDownloadQueues = new Set();
 const terminalDownloadUpdates = new Set();
@@ -41,7 +46,10 @@ async function storeImages(scope, images) {
         height: image.height,
         browsingLevel: image.browsingLevel,
         postId: image.postId,
-        username: image.username,
+        username: GalleryPolicy.creator(image)[0],
+        userId: image.userId ?? image.creatorId ?? image.user?.id ?? image.creator?.id,
+        modelVersionIds: image.modelVersionIds,
+        provenance: image.provenance,
         prompt: typeof image.prompt === 'string' ? image.prompt : typeof image.meta?.prompt === 'string' ? image.meta.prompt : undefined,
       };
       const key = `${scope}:${image.id}`;
@@ -217,6 +225,18 @@ async function runScan(scope) {
       await chrome.alarms.clear(alarmName(scope));
       return;
     }
+    const authors = await getAuthorPolicy();
+    const policyKey = JSON.stringify(authors);
+    if (state.authorPolicyKey && state.authorPolicyKey !== policyKey) throw new Error('Список авторов изменился. Начните новый обход галереи.');
+    if (!state.scopeVersionIds) {
+      const modelResponse = await fetchApiPage('https://civitai.com/api/v1/models/' + encodeURIComponent(state.target.modelId), token);
+      const model = await modelResponse.json();
+      if (String(model.id) !== String(state.target.modelId) || !Array.isArray(model.modelVersions)) throw new Error('Не удалось подтвердить модель.');
+      let ids = model.modelVersions.map(v => String(v.id));
+      if (state.target.modelVersionId) ids = ids.filter(id => id === String(state.target.modelVersionId));
+      if (!ids.length) throw new Error('Версия не принадлежит выбранной модели.');
+      state = { ...state, scopeVersionIds: ids, authorPolicyKey: policyKey };
+    }
     await setState(scope, { ...state, running: true, error: null });
     await chrome.alarms.create(alarmName(scope), { periodInMinutes: 0.5 });
     for (let i = 0; i < 25; i++) {
@@ -234,14 +254,23 @@ async function runScan(scope) {
       const response = await fetchApiPage(pageUrl, token);
       const data = await response.json();
       if (!data || !Array.isArray(data.items) || !data.metadata || typeof data.metadata !== 'object' || Array.isArray(data.metadata) || !Object.hasOwn(data.metadata, 'nextPage')) throw new Error('Неожиданный формат страницы Civitai API; позиция сохранена.');
-      const candidates = data.items.filter(item => item && item.type === 'image' && item.id && item.url);
+      const candidates = data.items;
       const blocklist = await getPromptBlacklist();
       const items = [];
       let ratingUnknownCount = 0;
       let promptMatchCount = 0;
       let promptNotEvaluableCount = 0;
       let promptNoMatchCount = 0;
+      const integrityCounts = { ...(state.integrityCounts || {}) };
+      const acceptedIds = new Set((await readImages(scope)).map(image => String(image.id)));
       for (const item of candidates) {
+        const reason = GalleryPolicy.galleryReason(item, state.scopeVersionIds) || GalleryPolicy.authorReason(item, authors) ||
+          (acceptedIds.has(String(item.id)) ? 'Duplicate gallery image' : null);
+        const key = reason || 'Confirmed frames';
+        integrityCounts[key] = (integrityCounts[key] || 0) + 1;
+        if (reason === 'Unknown rating') ratingUnknownCount++;
+        if (reason) continue;
+        acceptedIds.add(String(item.id));
         if (!KNOWN_RATING_LEVELS.has(item.browsingLevel)) {
           ratingUnknownCount++;
           continue;
@@ -253,7 +282,8 @@ async function runScan(scope) {
         }
         if (promptResult === 'not_evaluable') promptNotEvaluableCount++;
         else promptNoMatchCount++;
-        items.push(item);
+        items.push({ ...item, provenance: { modelId: state.target.modelId, modelVersionIds: item.modelVersionIds,
+          postId: item.postId ?? null, source: '/api/v1/images', membershipConfirmed: true } });
       }
       if ((scanGenerations.get(scope) || 0) !== generation) return;
       await storeImages(scope, items);
@@ -276,6 +306,7 @@ async function runScan(scope) {
         promptMatchCount: (state.promptMatchCount || 0) + promptMatchCount,
         promptNotEvaluableCount: (state.promptNotEvaluableCount || 0) + promptNotEvaluableCount,
         promptNoMatchCount: (state.promptNoMatchCount || 0) + promptNoMatchCount,
+        integrityCounts,
         nextPage,
         pagesSeen,
         lastPageUrl: pageKey,
@@ -306,6 +337,16 @@ function validCdnUrl(raw) {
   } catch (_) {
     return false;
   }
+}
+
+function originalImageUrl(raw) {
+  if (!validCdnUrl(raw)) throw new Error('Недопустимый CDN URL');
+  const url = new URL(raw);
+  url.pathname = url.pathname.replace(/\/(?:width|height)=\d+(?:,[^/]+)*(?=\/)/i, '/original=true')
+    .replace(/\/width=\d+$/i, '/original=true');
+  for (const key of ['width', 'height', 'quality', 'blur', 'format']) url.searchParams.delete(key);
+  if (!/original=true/i.test(url.pathname)) url.searchParams.set('original', 'true');
+  return url.href;
 }
 
 async function recordDownloadTerminal(id, terminalState) {
@@ -349,7 +390,12 @@ async function runDownloadQueue(scope) {
     while (state.nextIndex < stopAt) {
       if ((downloadGenerations.get(scope) || 0) !== generation) return;
       const item = state.items[state.nextIndex];
-      if (!validCdnUrl(item.url)) {
+      const authors = await getAuthorPolicy();
+      const rejection = GalleryPolicy.galleryReason(item, state.scopeVersionIds || []) || GalleryPolicy.authorReason(item, authors);
+      if (rejection || !item.provenance?.membershipConfirmed) {
+        state.failed++;
+        state.lastError = `image ${item.id}: ${rejection || 'Unconfirmed gallery image'}`;
+      } else if (!validCdnUrl(item.url)) {
         state.failed++;
         state.lastError = `Недопустимый CDN URL у image ID ${item.id}`;
       } else {
@@ -417,8 +463,8 @@ async function runDownloadQueue(scope) {
 
 function firstPage(target) {
   const url = new URL('https://civitai.com/api/v1/images');
-  url.searchParams.set('modelId', String(target.modelId));
   if (target.modelVersionId) url.searchParams.set('modelVersionId', String(target.modelVersionId));
+  else url.searchParams.set('modelId', String(target.modelId));
   url.searchParams.set('limit', '200');
   url.searchParams.set('sort', 'Newest');
   url.searchParams.set('browsingLevel', '31');
@@ -455,6 +501,12 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     const scope = scopeFor(target);
     if (message.type === 'start-scan') {
       let state = await getState(scope);
+      const authorPolicyKey = JSON.stringify(await getAuthorPolicy());
+      if (state && state.authorPolicyKey !== authorPolicyKey) {
+        scanGenerations.set(scope, (scanGenerations.get(scope) || 0) + 1);
+        await clearImages(scope);
+        state = null;
+      }
       if (!state) state = { target, nextPage: firstPage(target), lastPageUrl: null, pagesSeen: [], page: 0, count: 0, done: false, running: false, error: null };
       if (state.done && message.force) {
         scanGenerations.set(scope, (scanGenerations.get(scope) || 0) + 1);
@@ -489,25 +541,44 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         return { id: String(item.id), url: item.url, filename: item.filename, browsingLevel: item.browsingLevel, prompt: item.prompt };
       });
       if (JSON.stringify(candidates).length > 4_000_000) throw new Error('Очередь слишком велика для безопасного хранения браузером. Разделите загрузку на меньшие части.');
+      const scan = await getState(scope);
+      const authors = await getAuthorPolicy();
+      if (!scan?.scopeVersionIds?.length || scan.authorPolicyKey !== JSON.stringify(authors)) {
+        throw new Error('Политика авторов изменилась. Повторите обход галереи.');
+      }
+      const verified = new Map((await readImages(scope)).map(image => [String(image.id), image]));
       const blocklist = await getPromptBlacklist();
       const items = [];
       let excludedUnknownRating = 0;
       let excludedPrompt = 0;
       let promptNotEvaluable = 0;
       let promptNoMatch = 0;
+      let excludedAuthor = 0;
+      let excludedIntegrity = 0;
+      const queuedIds = new Set();
       for (const item of candidates) {
-        if (!KNOWN_RATING_LEVELS.has(item.browsingLevel)) {
+        const record = verified.get(item.id);
+        if (!record?.provenance?.membershipConfirmed || GalleryPolicy.galleryReason(record, scan.scopeVersionIds) || queuedIds.has(item.id)) {
+          excludedIntegrity++;
+          continue;
+        }
+        if (GalleryPolicy.authorReason(record, authors)) {
+          excludedAuthor++;
+          continue;
+        }
+        queuedIds.add(item.id);
+        if (!KNOWN_RATING_LEVELS.has(record.browsingLevel)) {
           excludedUnknownRating++;
           continue;
         }
-        const promptResult = promptFilterResult(item.prompt, blocklist);
+        const promptResult = promptFilterResult(record.prompt, blocklist);
         if (promptResult === 'match') {
           excludedPrompt++;
           continue;
         }
         if (promptResult === 'not_evaluable') promptNotEvaluable++;
         else promptNoMatch++;
-        items.push({ id: item.id, url: item.url, filename: item.filename });
+        items.push({ ...record, id: item.id, url: originalImageUrl(record.url), filename: item.filename });
       }
       if (items.length === 0) throw new Error(`После фильтрации не осталось файлов. Неизвестный рейтинг: ${excludedUnknownRating}, prompt blacklist: ${excludedPrompt}.`);
       const key = downloadStateKey(scope);
@@ -516,7 +587,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       downloadGenerations.set(scope, (downloadGenerations.get(scope) || 0) + 1);
       const state = {
         target, items, total: items.length, requested: candidates.length,
-        excludedUnknownRating, excludedPrompt, promptNotEvaluable, promptNoMatch,
+        excludedUnknownRating, excludedPrompt, excludedAuthor, excludedIntegrity, promptNotEvaluable, promptNoMatch,
+        scopeVersionIds: scan.scopeVersionIds,
         nextIndex: 0, started: 0, completed: 0, failed: 0, downloadIds: [],
         status: 'queued', lastError: null, updatedAt: Date.now(),
       };

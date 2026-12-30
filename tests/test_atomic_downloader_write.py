@@ -53,6 +53,7 @@ class AtomicDownloaderWriteTests(unittest.IsolatedAsyncioTestCase):
     def make_downloader(self, response):
         downloader = engine.CivitaiDownloader.__new__(engine.CivitaiDownloader)
         downloader.quality = "HD"
+        downloader.author_config = {"enabled": False}
         downloader.semaphore = asyncio.Semaphore(1)
         downloader.logger = logging.getLogger("atomic-downloader-test")
         downloader.max_path_length = 240

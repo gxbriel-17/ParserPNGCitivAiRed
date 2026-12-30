@@ -16,6 +16,7 @@ from urllib.parse import unquote, urlparse
 
 from core.civitai_url import parse_civitai_model_url
 from core.blocklist import BlocklistConfig
+from core.author_editor import open_author_editor
 from core.contracts import FilterPolicy, JobSpec
 from core.downloader_args import build_downloader_args
 from core.http_security import CivitaiApiRedirectHandler
@@ -296,6 +297,7 @@ class CivitaiGui:
             variable=self.skip_buzz_var,
         ).pack(side="left")
         ttk.Button(bl_row, text="Редактор чёрного списка...", command=self._open_blocklist_editor).pack(side="right")
+        ttk.Button(extra, text="Чёрный список авторов...", command=lambda: open_author_editor(self.root)).pack(anchor="w", pady=(4, 0))
         ttk.Label(
             extra,
             text="Проверяются известные варианты тегов в промпте каждого кадра; отсутствие промпта само по себе не является причиной пропуска.",
