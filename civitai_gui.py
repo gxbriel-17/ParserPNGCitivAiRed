@@ -26,6 +26,7 @@ from core.contracts import FilterPolicy, JobSpec
 from core.downloader_args import build_downloader_args
 from core.http_security import CivitaiApiRedirectHandler
 from core.gui_shortcuts import install_shortcuts
+from core.gui_theme import install_rounded_elements, make_icons
 from core.settings_store import load_settings, save_settings
 
 
@@ -49,6 +50,31 @@ VERSION_DISTRIBUTION_LABELS = {"combined": "Общая галерея", "balance
 VERSION_DISTRIBUTION_VALUES = {label: key for key, label in VERSION_DISTRIBUTION_LABELS.items()}
 LEGACY_SETTINGS = APP_DIR / "civitai_gui_settings.json"
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".avif"}
+
+UI_TOKENS = {
+    "bg": "#eef2f6",
+    "surface": "#ffffff",
+    "surface_alt": "#f4f7fa",
+    "border": "#cbd6e2",
+    "ink": "#162638",
+    "muted": "#4b5e73",
+    "header_bg": "#162d40",
+    "header_fg": "#ffffff",
+    "header_muted": "#c5dce6",
+    "nav_bg": "#214059",
+    "nav_active": "#2c5474",
+    "accent": "#087e83",
+    "accent_active": "#06676b",
+    "font_base": ("Segoe UI", 11),
+    "font_section": ("Segoe UI Semibold", 12),
+    "font_title": ("Segoe UI Semibold", 16),
+    "font_hint": ("Segoe UI", 10),
+    "font_badge": ("Segoe UI Semibold", 9),
+    "font_mono": ("Consolas", 9),
+    "pad_outer": (12, 8),
+    "pad_card": (12, 8),
+    "gap_card": 8,
+}
 
 
 def format_remaining_seconds(seconds: float) -> str:
@@ -108,10 +134,17 @@ class CivitaiGui:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title("Civitai Gallery Downloader")
+        screen_width = self.root.winfo_screenwidth()
         screen_height = self.root.winfo_screenheight()
-        window_height = max(720, min(1030, screen_height - 50))
-        self.root.geometry(f"{min(1440, self.root.winfo_screenwidth() - 40)}x{min(850, window_height)}")
-        self.root.minsize(760, min(600, window_height))
+        default_w = min(1440, max(960, screen_width - 40))
+        default_h = min(880, max(680, screen_height - 50))
+        self.settings = self._load_settings()
+        saved_geom = str(self.settings.get("window_geometry", "")).strip()
+        if re.fullmatch(r"\d{3,4}x\d{3,4}(?:[+-]\d+[+-]\d+)?", saved_geom):
+            self.root.geometry(saved_geom)
+        else:
+            self.root.geometry(f"{default_w}x{default_h}")
+        self.root.minsize(760, min(600, default_h))
         self.events: queue.Queue = queue.Queue(maxsize=5000)
         self.progress_snapshot_lock = threading.Lock()
         self.progress_snapshot: tuple | None = None
@@ -123,7 +156,7 @@ class CivitaiGui:
         self.cancel_requested = False
         self.target_key = ""
         self.resolved_folder_titles: dict[tuple[str, str | None], str] = {}
-        self.settings = self._load_settings()
+        self._log_entries: list[tuple[str, str | None]] = []
 
         self.url_var = tk.StringVar(value=self.settings.get("url", ""))
         self.output_var = tk.StringVar(value=self.settings.get("output", str(APP_DIR / "downloads")))
@@ -208,6 +241,8 @@ class CivitaiGui:
             "exclude_words": self.exclude_words_var.get().strip(),
             "skip_buzz": self.skip_buzz_var.get(),
             "skip_author_blacklist": self.skip_author_blacklist_var.get(),
+            "window_geometry": self.root.geometry(),
+            "advanced_open": bool(self.advanced_open_var.get()) if hasattr(self, "advanced_open_var") else False,
         })
         self.settings.pop("nsfw", None)
         try:
@@ -218,57 +253,94 @@ class CivitaiGui:
             return False
 
     def _build_ui(self) -> None:
-        bg, paper, ink = "#eef2f6", "#ffffff", "#18283b"
-        muted, accent, border = "#52657a", "#087e83", "#d4dee8"
+        t = UI_TOKENS
+        bg, paper, ink = t["bg"], t["surface"], t["ink"]
+        muted, accent, border = t["muted"], t["accent"], t["border"]
         self.root.configure(background=bg)
         style = ttk.Style(self.root)
         style.theme_use("clam")
-        style.configure(".", font=("Segoe UI", 10), foreground=ink, background=bg)
+        style.configure(".", font=t["font_base"], foreground=ink, background=bg)
         style.map(".", foreground=[("disabled", "#657589")])
         style.configure("TFrame", background=bg)
-        style.configure("Card.TFrame", background=paper)
+        style.configure("Card.TFrame", background=paper, bordercolor=border, relief="solid", borderwidth=1)
+        style.configure("CardInner.TFrame", background=paper)
         style.configure("Card.TLabel", background=paper, foreground=ink)
-        style.configure("Hint.TLabel", background=paper, foreground=muted, font=("Segoe UI", 9))
-        style.configure("CardTitle.TLabel", background=paper, foreground=ink, font=("Segoe UI Semibold", 12))
-        style.configure("Hero.TFrame", background="#193449")
-        style.configure("HeroTitle.TLabel", background="#193449", foreground="#ffffff", font=("Segoe UI Semibold", 18))
-        style.configure("HeroHint.TLabel", background="#193449", foreground="#c5dce6", font=("Segoe UI", 10))
-        style.configure("TEntry", fieldbackground="#f4f7fa", foreground=ink, bordercolor="#9aabba", padding=5,
-                        insertcolor=ink, selectbackground="#087e83", selectforeground="white")
-        style.map("TEntry", fieldbackground=[("disabled", "#e1e7ed"), ("readonly", "#f4f7fa")],
-                  foreground=[("disabled", "#52657a"), ("!disabled", ink)],
+        style.configure("Hint.TLabel", background=paper, foreground=muted, font=t["font_hint"])
+        style.configure("CardTitle.TLabel", background=paper, foreground=ink, font=t["font_section"])
+        style.configure("Hero.TFrame", background=t["header_bg"])
+        style.configure("HeroTitle.TLabel", background=t["header_bg"], foreground=t["header_fg"], font=t["font_title"])
+        style.configure("HeroBadge.TLabel", background=t["nav_bg"], foreground=t["header_muted"], font=t["font_badge"], padding=(8, 3))
+        style.configure("Nav.TButton", background=t["nav_bg"], foreground=t["header_fg"], borderwidth=0, padding=(10, 4), font=t["font_hint"])
+        style.map("Nav.TButton", background=[("active", t["nav_active"])], foreground=[("!disabled", t["header_fg"])])
+        style.configure("Footer.TFrame", background=t["surface_alt"])
+        style.configure("Footer.TLabel", background=t["surface_alt"], foreground=ink)
+        style.configure("Footer.TCheckbutton", background=t["surface_alt"], foreground=ink, indicatorsize=16,
+                        indicatorbackground="#ffffff", indicatorforeground="#ffffff",
+                        upperbordercolor="#8295a8", lowerbordercolor="#8295a8", padding=(2, 2))
+        style.map("Footer.TCheckbutton", background=[("active", t["surface_alt"])],
+                  indicatorbackground=[("selected", accent), ("active", "#d5e5e8")],
+                  indicatorforeground=[("selected", "#ffffff")])
+        style.configure("TEntry", fieldbackground=t["surface_alt"], foreground=ink, bordercolor="#9aabba", padding=(6, 4),
+                        insertcolor=ink, selectbackground=accent, selectforeground="white")
+        style.map("TEntry", fieldbackground=[("disabled", "#e1e7ed"), ("readonly", t["surface_alt"])],
+                  foreground=[("disabled", muted), ("!disabled", ink)],
                   bordercolor=[("focus", accent)])
         for name in ("TCombobox", "TSpinbox"):
-            style.configure(name, fieldbackground="#f4f7fa", foreground=ink, background="#dbe5ed",
-                            bordercolor="#9aabba", arrowcolor=ink, padding=4,
-                            selectbackground="#087e83", selectforeground="white")
-            style.map(name, fieldbackground=[("disabled", "#e1e7ed"), ("readonly", "#f4f7fa")],
-                      foreground=[("disabled", "#52657a"), ("!disabled", ink)],
-                      selectbackground=[("readonly", "#f4f7fa")],
+            style.configure(name, fieldbackground=t["surface_alt"], foreground=ink, background="#dbe5ed",
+                            bordercolor="#9aabba", arrowcolor=ink, padding=(6, 4),
+                            selectbackground=accent, selectforeground="white")
+            style.map(name, fieldbackground=[("disabled", "#e1e7ed"), ("readonly", t["surface_alt"])],
+                      foreground=[("disabled", muted), ("!disabled", ink)],
+                      selectbackground=[("readonly", t["surface_alt"])],
                       selectforeground=[("readonly", ink)],
                       background=[("active", "#c7d8e5")], bordercolor=[("focus", accent)])
-        self.root.option_add("*TCombobox*Listbox.background", "#f4f7fa")
+        self.root.option_add("*TCombobox*Listbox.background", t["surface_alt"])
         self.root.option_add("*TCombobox*Listbox.foreground", ink)
-        self.root.option_add("*TCombobox*Listbox.selectBackground", "#087e83")
+        self.root.option_add("*TCombobox*Listbox.selectBackground", accent)
         self.root.option_add("*TCombobox*Listbox.selectForeground", "white")
-        style.configure("Card.TCheckbutton", background=paper, foreground=ink, indicatorsize=17,
-                        indicatorbackground="#f4f7fa", indicatorforeground="#ffffff",
+        style.configure("Card.TCheckbutton", background=paper, foreground=ink, indicatorsize=16,
+                        indicatorbackground=t["surface_alt"], indicatorforeground="#ffffff",
                         upperbordercolor="#8295a8", lowerbordercolor="#8295a8", padding=(2, 2))
         style.map("Card.TCheckbutton", background=[("active", paper)],
                   indicatorbackground=[("selected", accent), ("active", "#d5e5e8")],
                   indicatorforeground=[("selected", "#ffffff")],
                   foreground=[("!disabled", ink)])
-        style.configure("TButton", padding=(10, 5), background="#e3eaf1", bordercolor=border)
+        style.configure("TButton", padding=(10, 4), background="#e3eaf1", bordercolor=border)
+        style.configure("Preset.TButton", padding=(6, 2), background="#e3eaf1", bordercolor=border, font=t["font_hint"])
+        style.map("Preset.TButton", background=[("active", "#c7d8e5")], foreground=[("!disabled", ink)])
         style.map("TButton", background=[("active", "#c7d8e5")], foreground=[("!disabled", ink)])
-        style.configure("Primary.TButton", background=accent, foreground="white", font=("Segoe UI Semibold", 10), padding=(14, 6))
-        style.map("Primary.TButton", background=[("disabled", "#a5b9c1"), ("active", "#096b70")],
+        style.configure("Primary.TButton", background=accent, foreground="white", font=("Segoe UI Semibold", 10), padding=(14, 5))
+        style.map("Primary.TButton", background=[("disabled", "#a5b9c1"), ("active", t["accent_active"])],
                   foreground=[("disabled", "#334b58"), ("!disabled", "#ffffff")])
         style.configure("Horizontal.TProgressbar", background=accent, troughcolor="#dce5ec", bordercolor="#dce5ec")
+        self._theme_images = install_rounded_elements(self.root, style, t)
+        self._icons = make_icons(self.root)
 
-        footer_shell = ttk.Frame(self.root)
+        # Persistent compact top bar
+        hero = ttk.Frame(self.root, style="Hero.TFrame", padding=(14, 6))
+        hero.pack(side="top", fill="x")
+        ttk.Label(hero, text="Civitai Gallery Downloader", style="HeroTitle.TLabel").pack(side="left")
+
+        nav = ttk.Frame(hero, style="Hero.TFrame")
+        nav.pack(side="left", padx=(18, 0))
+        self._api_badge_var = tk.StringVar()
+        ttk.Label(hero, textvariable=self._api_badge_var, style="HeroBadge.TLabel").pack(side="right")
+
+        def update_api_badge(*_args: object) -> None:
+            has_key = bool(self.api_key_var.get().strip())
+            self._api_badge_var.set("API: ключ задан" if has_key else "API: публичный режим")
+
+        self.api_key_var.trace_add("write", update_api_badge)
+        update_api_badge()
+
+        # Persistent bottom action bar separated by 1px border
+        footer_border = tk.Frame(self.root, background=border, height=1)
+        footer_border.pack(side="bottom", fill="x")
+        footer_shell = ttk.Frame(self.root, style="Footer.TFrame")
         footer_shell.pack(side="bottom", fill="x")
-        footer = ttk.Frame(footer_shell, padding=(0, 6))
+        footer = ttk.Frame(footer_shell, style="Footer.TFrame", padding=(14, 8))
         footer.pack(fill="x")
+
         scroll = ttk.Frame(self.root)
         scroll.pack(fill="both", expand=True)
         canvas = tk.Canvas(scroll, background=bg, highlightthickness=0)
@@ -276,19 +348,54 @@ class CivitaiGui:
         canvas.configure(yscrollcommand=scrollbar.set)
         scrollbar.pack(side="right", fill="y")
         canvas.pack(side="left", fill="both", expand=True)
-        outer = ttk.Frame(canvas, padding=(12, 10))
-        window = canvas.create_window(0, 0, window=outer, anchor="n")
-        outer.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
-
-        hero = ttk.Frame(outer, style="Hero.TFrame", padding=(16, 9))
-        hero.pack(fill="x", pady=(0, 8))
-        ttk.Label(hero, text="Civitai Gallery Downloader", style="HeroTitle.TLabel").pack(side="left")
-        ttk.Label(hero, text="Галереи  /  Фильтры  /  Файлы", style="HeroHint.TLabel").pack(side="right", padx=(8, 0))
+        viewport = ttk.Frame(canvas, padding=t["pad_outer"])
+        window = canvas.create_window(0, 0, window=viewport, anchor="n")
+        viewport.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+        viewport.columnconfigure(0, weight=1)
+        outer = ttk.Frame(viewport)
+        outer.grid(row=0, column=0, sticky="nsew")
+        sidebar = ttk.Frame(viewport)
+        sidebar.grid(row=0, column=1, sticky="new", padx=(10, 0))
+        style.configure("SideBarTitle.TLabel", background=t["nav_bg"], foreground="white",
+                        font=t["font_section"], padding=(10, 6))
+        def sidebar_section(title):
+            frame = ttk.Frame(sidebar, style="Card.TFrame", padding=3)
+            frame.pack(fill="x", pady=(0, 8))
+            ttk.Label(frame, text=title, style="SideBarTitle.TLabel").pack(fill="x")
+            body = ttk.Frame(frame, style="CardInner.TFrame", padding=(10, 8))
+            body.pack(fill="x")
+            return body
+        status_body = sidebar_section("Статус")
+        side_state = tk.StringVar(value="Готов к загрузке")
+        ttk.Label(status_body, textvariable=side_state, style="CardTitle.TLabel", width=25).pack(anchor="w")
+        ttk.Label(status_body, textvariable=self.status_var, style="Hint.TLabel",
+                  wraplength=205).pack(anchor="w", pady=(4, 0))
+        queue_body = sidebar_section("Очередь")
+        side_queue = tk.StringVar(value="Выполняется: 0")
+        ttk.Label(queue_body, textvariable=side_queue, style="Card.TLabel").pack(anchor="w")
+        files_body = sidebar_section("Файлы")
+        ttk.Label(files_body, textvariable=self.count_var, style="Card.TLabel",
+                  wraplength=205).pack(anchor="w")
+        progress_body = sidebar_section("Прогресс")
+        ttk.Label(progress_body, textvariable=self.progress_text_var, style="Card.TLabel",
+                  wraplength=205).pack(anchor="w")
+        log_body = sidebar_section("Журнал активности")
+        side_log = tk.StringVar(value="Приложение запущено")
+        ttk.Label(log_body, textvariable=side_log, style="Hint.TLabel",
+                  wraplength=205, justify="left").pack(anchor="w")
+        self.side_log_var = side_log
+        self._side_messages = []
+        self._side_state_var = side_state
+        self._side_queue_var = side_queue
 
         def card(parent, title):
-            frame = ttk.Frame(parent, style="Card.TFrame", padding=(12, 9))
-            ttk.Label(frame, text=title, style="CardTitle.TLabel").pack(anchor="w", pady=(0, 5))
-            body = ttk.Frame(frame, style="Card.TFrame")
+            frame = ttk.Frame(parent, style="Card.TFrame", padding=3)
+            dark = title.startswith(("02", "03"))
+            heading = ttk.Label(frame, text=title[4:] if title[:2].isdigit() else title,
+                                style="SideBarTitle.TLabel" if dark else "CardTitle.TLabel",
+                                padding=(10, 6))
+            heading.pack(fill="x")
+            body = ttk.Frame(frame, style="CardInner.TFrame", padding=t["pad_card"])
             body.pack(fill="both", expand=True)
             return frame, body
 
@@ -298,165 +405,301 @@ class CivitaiGui:
         def check(parent, title, var):
             return ttk.Checkbutton(parent, text=title, variable=var, style="Card.TCheckbutton")
 
-        def field(parent, row, title, widget):
-            label(parent, title).grid(row=row, column=0, sticky="w", padx=(0, 8), pady=2)
-            widget.grid(row=row, column=1, sticky="ew", pady=2)
+        def field(parent, row, title, widget, col=0):
+            label(parent, title).grid(row=row, column=col, sticky="w", padx=(0, 8), pady=3)
+            widget.grid(row=row, column=col + 1, sticky="ew", pady=3)
 
+        # Section 01: Source & destination
         source, src = card(outer, "01  Источник и сохранение")
-        source.pack(fill="x", pady=(0, 8))
-        src.columnconfigure(1, weight=1)
+        source.pack(fill="x", pady=(0, t["gap_card"]))
         self.url_entry = ttk.Entry(src, textvariable=self.url_var)
-        field(src, 0, "Ссылка на модель", self.url_entry)
-        ttk.Button(src, text="Вставить", command=self._paste_url).grid(row=0, column=2, sticky="ew", padx=(8, 0), pady=4)
-        field(src, 1, "Папка сохранения", ttk.Entry(src, textvariable=self.output_var))
-        ttk.Button(src, text="Обзор…", command=self._choose_folder).grid(row=1, column=2, sticky="ew", padx=(8, 0), pady=4)
-        self.api_key_entry = ttk.Entry(src, textvariable=self.api_key_var, show="•")
-        field(src, 2, "API key", self.api_key_entry)
+        url_lbl = label(src, "Ссылка на модель")
+        url_btn = ttk.Button(src, text="Вставить", command=self._paste_url)
+        out_lbl = label(src, "Папка сохранения")
+        out_entry = ttk.Entry(src, textvariable=self.output_var)
+        out_btn = ttk.Button(src, text="Обзор…", command=self._choose_folder)
+        key_lbl = label(src, "API key")
+        self.api_key_entry = ttk.Entry(src, textvariable=self.api_key_var, show="•", width=22)
         self.api_key_visible = False
         self.api_key_toggle_btn = ttk.Button(src, text="Показать", command=self._toggle_api_key)
-        self.api_key_toggle_btn.grid(row=2, column=2, sticky="ew", padx=(8, 0), pady=4)
         self.folder_preview_var = tk.StringVar()
-        ttk.Label(src, textvariable=self.folder_preview_var, style="Hint.TLabel").grid(row=3, column=1, columnspan=2, sticky="w", pady=(4, 0))
+        preview_lbl = ttk.Label(src, textvariable=self.folder_preview_var, style="Hint.TLabel")
         self.url_var.trace_add("write", self._update_folder_preview)
         self.output_var.trace_add("write", self._update_folder_preview)
         self.create_zip_var.trace_add("write", self._update_folder_preview)
         self._update_folder_preview()
 
+        # Section 02 & 03: Two balanced columns
         cards = ttk.Frame(outer)
-        cards.pack(fill="x")
+        cards.pack(fill="x", pady=(0, t["gap_card"]))
+
         dl, d = card(cards, "02  Параметры загрузки")
         d.columnconfigure(1, weight=1)
-        field(d, 0, "Качество", ttk.Combobox(d, textvariable=self.quality_var, values=("Оригинал (HD)", "Быстрее (SD)"), state="readonly"))
-        field(d, 1, "Потоков", ttk.Spinbox(d, from_=1, to=16, textvariable=self.workers_var))
-        field(d, 2, "Лимит (0 — все)", ttk.Spinbox(d, from_=0, to=100000, textvariable=self.limit_var))
-        for row, title, var in ((3, "Скачать заново", self.redownload_var), (4, "Начать просмотр с первой страницы", self.restart_scan_var), (5, "Сохранять .txt метаданные", self.save_meta_var), (6, "Создавать ZIP", self.create_zip_var)):
-            check(d, title, var).grid(row=row, column=0, columnspan=2, sticky="w", pady=1)
-        ttk.Label(d, text="Лимит может быть превышен для завершения карусели.", style="Hint.TLabel", wraplength=300).grid(row=8, column=0, columnspan=2, sticky="w", pady=(2, 0))
-        check(d, "Проверять ранее скачанные посты", self.verify_existing_posts_var).grid(
-            row=9, column=0, columnspan=2, sticky="w", pady=3)
-        ttk.Label(d, text="Ищет пропущенные кадры. Может потребовать много запросов.",
-                  style="Hint.TLabel", wraplength=300).grid(row=10, column=0, columnspan=2, sticky="w")
+        d_top = ttk.Frame(d, style="CardInner.TFrame")
+        d_top.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+        d_top.columnconfigure(1, weight=1)
+        label(d_top, "Качество").grid(row=0, column=0, sticky="w", padx=(0, 6))
+        ttk.Combobox(d_top, textvariable=self.quality_var, values=("Оригинал (HD)", "Быстрее (SD)"), state="readonly", width=16).grid(row=0, column=1, sticky="ew", padx=(0, 12))
+        label(d_top, "Потоков").grid(row=0, column=2, sticky="w", padx=(0, 6))
+        ttk.Spinbox(d_top, from_=1, to=16, textvariable=self.workers_var, width=5).grid(row=0, column=3, sticky="w", padx=(0, 12))
+        label(d_top, "Лимит (0—все)").grid(row=0, column=4, sticky="w", padx=(0, 6))
+        ttk.Spinbox(d_top, from_=0, to=100000, textvariable=self.limit_var, width=7).grid(row=0, column=5, sticky="w")
 
-        gallery, g = card(cards, "03  Галерея")
+        d_checks = ttk.Frame(d, style="CardInner.TFrame")
+        d_checks.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(2, 4))
+        d_checks.columnconfigure(0, weight=1)
+        d_checks.columnconfigure(1, weight=1)
+        check(d_checks, "Скачать заново", self.redownload_var).grid(row=0, column=0, sticky="w", pady=2)
+        check(d_checks, "Начать с первой страницы", self.restart_scan_var).grid(row=0, column=1, sticky="w", pady=2)
+        check(d_checks, "Сохранять .txt метаданные", self.save_meta_var).grid(row=1, column=0, sticky="w", pady=2)
+        check(d_checks, "Создавать ZIP", self.create_zip_var).grid(row=1, column=1, sticky="w", pady=2)
+        check(d_checks, "Проверять ранее скачанные посты", self.verify_existing_posts_var).grid(row=2, column=0, columnspan=2, sticky="w", pady=(4, 1))
+        ttk.Label(d, text="Лимит может быть превышен для завершения карусели. Проверка постов может требовать доп. запросов.",
+                  style="Hint.TLabel", wraplength=440).grid(row=2, column=0, columnspan=2, sticky="w", pady=(2, 0))
+
+        gallery, g = card(cards, "03  Фильтры галереи")
         g.columnconfigure(1, weight=1)
-        field(g, 0, "Сортировка", ttk.Combobox(g, textvariable=self.sort_var, values=("Most Reactions", "Most Comments", "Most Collected", "Newest", "Oldest", "Random"), state="readonly"))
-        field(g, 1, "Период", ttk.Combobox(g, textvariable=self.period_var, values=("AllTime", "Year", "Month", "Week", "Day"), state="readonly"))
-        field(g, 2, "Base model", ttk.Entry(g, textvariable=self.base_models_var))
-        field(g, 3, "Автор", ttk.Entry(g, textvariable=self.username_var))
-        field(g, 4, "Tag ID", ttk.Entry(g, textvariable=self.tag_ids_var))
-        ttk.Button(g, text="Найти теги…", command=self._open_tag_search).grid(row=5, column=1, sticky="ew", pady=4)
-        label(g, "Уровни").grid(row=6, column=0, sticky="w", pady=4)
-        ratings = ttk.Frame(g, style="Card.TFrame")
-        ratings.grid(row=6, column=1, sticky="w")
-        for lvl, title in ((1, "PG"), (2, "PG-13"), (4, "R"), (8, "X"), (16, "XXX")):
-            check(ratings, title, self.level_vars[lvl]).pack(side="left")
-        presets = ttk.Frame(g, style="Card.TFrame")
-        presets.grid(row=7, column=1, sticky="w", pady=4)
-        for title, levels in (("SFW", (1, 2)), ("Без XXX", (1, 2, 4, 8)), ("Все", (1, 2, 4, 8, 16))):
-            ttk.Button(presets, text=title, command=lambda levels=levels: self._set_rating_preset(levels)).pack(side="left", padx=(0, 4))
-        label(g, "Версии").grid(row=8, column=0, sticky="w", pady=4)
-        ttk.Combobox(g, textvariable=self.version_distribution_var, state="readonly",
-                     values=tuple(VERSION_DISTRIBUTION_LABELS.values())).grid(row=8, column=1, sticky="ew", pady=4)
-        ttk.Label(g, text="Для ссылки на всю модель",
-                  style="Hint.TLabel").grid(row=9, column=1, sticky="w")
+        g.columnconfigure(3, weight=1)
+        field(g, 0, "Сортировка", ttk.Combobox(g, textvariable=self.sort_var, values=("Most Reactions", "Most Comments", "Most Collected", "Newest", "Oldest", "Random"), state="readonly", width=15), col=0)
+        label(g, "Период").grid(row=0, column=2, sticky="w", padx=(12, 8), pady=3)
+        ttk.Combobox(g, textvariable=self.period_var, values=("AllTime", "Year", "Month", "Week", "Day"), state="readonly", width=10).grid(row=0, column=3, sticky="ew", pady=3)
 
-        extra, e = card(cards, "04  Дополнительные фильтры")
+        field(g, 1, "Версии", ttk.Combobox(g, textvariable=self.version_distribution_var, state="readonly", values=tuple(VERSION_DISTRIBUTION_LABELS.values()), width=18), col=0)
+        label(g, "Tag ID").grid(row=1, column=2, sticky="w", padx=(12, 8), pady=3)
+        tag_wrap = ttk.Frame(g, style="CardInner.TFrame")
+        tag_wrap.grid(row=1, column=3, sticky="ew", pady=3)
+        tag_wrap.columnconfigure(0, weight=1)
+        ttk.Entry(tag_wrap, textvariable=self.tag_ids_var, width=10).grid(row=0, column=0, sticky="ew")
+        ttk.Button(tag_wrap, text="Найти…", command=self._open_tag_search).grid(row=0, column=1, padx=(6, 0))
+
+        field(g, 2, "Base model", ttk.Entry(g, textvariable=self.base_models_var, width=15), col=0)
+        label(g, "Автор").grid(row=2, column=2, sticky="w", padx=(12, 8), pady=3)
+        ttk.Entry(g, textvariable=self.username_var, width=14).grid(row=2, column=3, sticky="ew", pady=3)
+
+        label(g, "Уровни").grid(row=3, column=0, sticky="w", pady=(6, 2))
+        ratings_row = ttk.Frame(g, style="CardInner.TFrame")
+        ratings_row.grid(row=3, column=1, columnspan=3, sticky="ew", pady=(6, 2))
+        for lvl, title in ((1, "PG"), (2, "PG-13"), (4, "R"), (8, "X"), (16, "XXX")):
+            check(ratings_row, title, self.level_vars[lvl]).pack(side="left", padx=(0, 2))
+        ttk.Separator(ratings_row, orient="vertical").pack(side="left", fill="y", padx=4, pady=2)
+        for title, levels in (("SFW", (1, 2)), ("Без XXX", (1, 2, 4, 8)), ("Все", (1, 2, 4, 8, 16))):
+            ttk.Button(ratings_row, text=title, style="Preset.TButton", command=lambda levels=levels: self._set_rating_preset(levels)).pack(side="left", padx=(0, 3))
+
+        # Arrange each card vertically for quick scanning.
+        for widget in d_top.winfo_children():
+            col = int(widget.grid_info()["column"])
+            widget.grid_configure(row=col // 2, column=col % 2,
+                                  sticky="ew" if col % 2 else "w", padx=(0, 8), pady=2)
+        for widget in d_checks.winfo_children():
+            info = widget.grid_info()
+            row, col = int(info["row"]), int(info["column"])
+            widget.grid_configure(row=row * 2 + col, column=0, columnspan=2)
+        gallery_rows = {(0, 0): 0, (0, 1): 0, (0, 2): 1, (0, 3): 1,
+                        (2, 0): 2, (2, 1): 2, (2, 2): 3, (2, 3): 3,
+                        (1, 2): 4, (1, 3): 4, (3, 0): 5, (3, 1): 5,
+                        (1, 0): 6, (1, 1): 6}
+        for widget in g.winfo_children():
+            info = widget.grid_info()
+            row, col = int(info["row"]), int(info["column"])
+            widget.grid_configure(row=gallery_rows.get((row, col), row),
+                                  column=0 if col in (0, 2) else 1, columnspan=1,
+                                  padx=(0, 8) if col in (0, 2) else 0, pady=3)
+        g.columnconfigure(3, weight=0)
+        for widget in ratings_row.winfo_children():
+            if isinstance(widget, (ttk.Button, ttk.Separator)):
+                widget.destroy()
+        presets = ttk.Frame(g, style="CardInner.TFrame")
+        presets.grid(row=6, column=1, sticky="w", pady=3)
+        for title, levels in (("SFW", (1, 2)), ("Без XXX", (1, 2, 4, 8)), ("Все", (1, 2, 4, 8, 16))):
+            ttk.Button(presets, text=title, style="Preset.TButton",
+                       command=lambda levels=levels: self._set_rating_preset(levels)).pack(side="left", padx=(0, 4))
+        for widget in g.winfo_children():
+            info = widget.grid_info()
+            if widget is not presets and int(info["row"]) == 6:
+                widget.grid_configure(row=7)
+
+        # Section 04: Collapsible full-width Advanced Filters strip
+        extra = ttk.Frame(outer, style="Card.TFrame", padding=t["pad_card"])
+        extra.pack(fill="x", pady=(0, t["gap_card"]))
+        extra_header = ttk.Frame(extra, style="CardInner.TFrame")
+        extra_header.pack(fill="x")
+        ttk.Label(extra_header, text="Дополнительные фильтры", style="CardTitle.TLabel").pack(side="left")
+        self.advanced_open_var = tk.BooleanVar(value=bool(self.settings.get("advanced_open", False)))
+        advanced_summary = tk.StringVar()
+        ttk.Label(extra_header, textvariable=advanced_summary, style="Hint.TLabel").pack(side="left", padx=(12, 0))
+        advanced_button = ttk.Button(extra_header, text="Развернуть", width=11)
+        advanced_button.pack(side="right")
+        ttk.Button(extra_header, text="ЧС авторов…", command=self._open_author_blocklist_editor).pack(side="right", padx=(0, 6))
+        ttk.Button(extra_header, text="ЧС промптов…", command=self._open_blocklist_editor).pack(side="right", padx=(0, 6))
+
+        e = ttk.Frame(extra, style="CardInner.TFrame")
         e.columnconfigure(0, weight=1)
         e.columnconfigure(1, weight=1)
-        dimensions = ttk.Frame(e, style="Card.TFrame")
-        dimensions.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
+        dimensions = ttk.Frame(e, style="CardInner.TFrame")
         dimensions.columnconfigure(1, weight=1)
-        rules = ttk.Frame(e, style="Card.TFrame")
-        rules.grid(row=0, column=1, sticky="nsew", padx=(12, 0))
+        rules = ttk.Frame(e, style="CardInner.TFrame")
         rules.columnconfigure(1, weight=1)
+
         field(dimensions, 0, "Ориентация", ttk.Combobox(dimensions, textvariable=self.orientation_var, values=("Любая", "Портрет", "Альбом", "Квадрат"), state="readonly"))
         field(dimensions, 1, "Пол", ttk.Combobox(dimensions, textvariable=self.gender_var, values=("Любой", "Только девушки", "Только парни"), state="readonly"))
-        limits = ttk.Frame(dimensions, style="Card.TFrame")
-        limits.grid(row=2, column=1, sticky="ew", pady=4)
+        limits = ttk.Frame(dimensions, style="CardInner.TFrame")
+        limits.grid(row=2, column=1, sticky="ew", pady=3)
         label(dimensions, "Минимумы").grid(row=2, column=0, sticky="w")
         for col, (title, var) in enumerate((("W", self.min_width_var), ("H", self.min_height_var), ("Реакции", self.min_reactions_var))):
             limits.columnconfigure(col, weight=1)
             ttk.Label(limits, text=title, style="Hint.TLabel").grid(row=0, column=col, sticky="w")
-            ttk.Entry(limits, textvariable=var, width=5).grid(row=1, column=col, sticky="ew", padx=(0, 4))
+            ttk.Entry(limits, textvariable=var, width=6).grid(row=1, column=col, sticky="ew", padx=(0, 6))
+        check(dimensions, "Только с метаданными генерации", self.require_meta_var).grid(row=3, column=0, columnspan=2, sticky="w", pady=(4, 2))
+        ttk.Label(dimensions, text="Пол определяется по словам в промпте; кадры без промпта тоже могут пройти.",
+                  style="Hint.TLabel", wraplength=420).grid(row=4, column=0, columnspan=2, sticky="w")
+
         field(rules, 0, "Есть в промпте", ttk.Entry(rules, textvariable=self.include_words_var))
         field(rules, 1, "Исключить", ttk.Entry(rules, textvariable=self.exclude_words_var))
-        check(dimensions, "Только с метаданными генерации", self.require_meta_var).grid(row=3, column=0, columnspan=2, sticky="w", pady=4)
-        ttk.Label(dimensions, text="Пол проверяется по словам в промпте. Картинки без промпта тоже могут пройти.",
-                  style="Hint.TLabel", wraplength=300).grid(row=4, column=0, columnspan=2, sticky="w", pady=(2, 4))
         for row, title, var, command in ((2, "Список промптов", self.skip_buzz_var, self._open_blocklist_editor), (3, "Список авторов", self.skip_author_blacklist_var, self._open_author_blocklist_editor)):
-            check(rules, title, var).grid(row=row, column=0, sticky="w", pady=4)
-            ttk.Button(rules, text="Редактор…", command=command).grid(row=row, column=1, sticky="ew", pady=4)
+            check(rules, title, var).grid(row=row, column=0, sticky="w", pady=3)
+            ttk.Button(rules, text="Редактор…", command=command).grid(row=row, column=1, sticky="ew", pady=3)
 
-        layout = [None]
-        advanced_open = tk.BooleanVar(value=False)
-        advanced_summary = tk.StringVar()
         def summarize(*_):
             active = [self.orientation_var.get(), self.gender_var.get()]
             active += [name for name, var in (("ЧС промптов", self.skip_buzz_var),
                        ("ЧС авторов", self.skip_author_blacklist_var), ("Метаданные", self.require_meta_var)) if var.get()]
-            advanced_summary.set(" · ".join(v for v in active if v not in ("Любая", "Любой")))
-        def toggle_advanced():
-            advanced_open.set(not advanced_open.get())
-            for panel in (dimensions, rules):
-                panel.grid() if advanced_open.get() else panel.grid_remove()
-            advanced_button.configure(text="Свернуть" if advanced_open.get() else "Развернуть")
+            summary_items = [v for v in active if v not in ("Любая", "Любой")]
+            advanced_summary.set(" · ".join(summary_items) if summary_items else "Без доп. ограничений")
+
+        layout = [None, None]
+
+        def apply_advanced_visibility() -> None:
+            is_open = self.advanced_open_var.get()
+            if is_open:
+                e.pack(fill="x", pady=(8, 0))
+                advanced_button.configure(text="Свернуть")
+            else:
+                e.pack_forget()
+                advanced_button.configure(text="Развернуть")
+
+        def toggle_advanced() -> None:
+            self.advanced_open_var.set(not self.advanced_open_var.get())
+            apply_advanced_visibility()
             layout[0] = None
-            resize(type("Size", (), {"width": canvas.winfo_width()})())
-        advanced_button = ttk.Button(e, text="Развернуть", command=toggle_advanced)
-        advanced_button.grid(row=2, column=1, sticky="e", pady=(4, 0))
-        ttk.Label(e, textvariable=advanced_summary, style="Hint.TLabel", wraplength=420).grid(row=2, column=0, sticky="w")
-        for panel in (dimensions, rules):
-            panel.grid_remove()
+            resize(type("Size", (), {"width": max(canvas.winfo_width(), 900)})())
+
+        advanced_button.configure(command=toggle_advanced)
         for var in (self.orientation_var, self.gender_var, self.skip_buzz_var, self.skip_author_blacklist_var, self.require_meta_var):
             var.trace_add("write", summarize)
         summarize()
+        apply_advanced_visibility()
+
+        def show_filters():
+            self.root.update_idletasks()
+            canvas.yview_moveto(max(0, gallery.winfo_rooty() - viewport.winfo_rooty()) /
+                                max(1, viewport.winfo_height()))
+
+        def show_journal():
+            if not self._log_visible:
+                self._toggle_log()
+            self.log.focus_set()
+
+        nav_buttons = {}
+        def select_nav(title, action):
+            for name, button in nav_buttons.items():
+                button.configure(style="SelectedNav.TButton" if name == title else "Nav.TButton")
+            action()
+
+        for title, icon, action in (
+            ("Галерея", "gallery", lambda: canvas.yview_moveto(0)),
+            ("Фильтры", "filter", show_filters),
+            ("Очередь", "queue", self._open_batch),
+            ("Файлы", "folder", self._open_output),
+            ("Журнал", "log", show_journal),
+        ):
+            button = ttk.Button(nav, text=title, image=self._icons[icon], compound="left",
+                                style="SelectedNav.TButton" if title == "Галерея" else "Nav.TButton",
+                                command=lambda title=title, action=action: select_nav(title, action))
+            button.pack(side="left", padx=(0, 5))
+            nav_buttons[title] = button
+
         def resize(event):
-            width = event.width
+            width = max(event.width, 640)
             canvas.coords(window, event.width / 2, 0)
             canvas.itemconfigure(window, width=width)
+            show_sidebar = width >= 1340
+            if sidebar.winfo_manager() != ("grid" if show_sidebar else ""):
+                if show_sidebar:
+                    sidebar.grid()
+                else:
+                    sidebar.grid_remove()
+            content_width = width - (260 if show_sidebar else 0)
             margin = max(12, (footer_shell.winfo_width() - width) // 2 + 12)
             footer.pack_configure(padx=(margin, margin + scrollbar.winfo_width()))
-            status_label.configure(wraplength=max(250, width - 260))
-            columns = 3 if width >= 1250 and advanced_open.get() else 2 if width >= 900 else 1
+            status_label.configure(wraplength=max(260, width - 300))
+
+            src_wide = False
+            if layout[1] != src_wide:
+                layout[1] = src_wide
+                for w_item in (url_lbl, self.url_entry, url_btn, out_lbl, out_entry, out_btn, key_lbl, self.api_key_entry, self.api_key_toggle_btn, preview_lbl):
+                    w_item.grid_forget()
+                for c_idx in range(6):
+                    src.columnconfigure(c_idx, weight=0)
+                if src_wide:
+                    src.columnconfigure(1, weight=3)
+                    src.columnconfigure(4, weight=1)
+                    url_lbl.grid(row=0, column=0, sticky="w", padx=(0, 8), pady=3)
+                    self.url_entry.grid(row=0, column=1, sticky="ew", pady=3)
+                    url_btn.grid(row=0, column=2, sticky="ew", padx=(6, 14), pady=3)
+                    key_lbl.grid(row=0, column=3, sticky="w", padx=(0, 8), pady=3)
+                    self.api_key_entry.grid(row=0, column=4, sticky="ew", pady=3)
+                    self.api_key_toggle_btn.grid(row=0, column=5, sticky="ew", padx=(6, 0), pady=3)
+                    out_lbl.grid(row=1, column=0, sticky="w", padx=(0, 8), pady=3)
+                    out_entry.grid(row=1, column=1, sticky="ew", pady=3)
+                    out_btn.grid(row=1, column=2, sticky="ew", padx=(6, 14), pady=3)
+                    preview_lbl.grid(row=1, column=3, columnspan=3, sticky="w", pady=3)
+                else:
+                    src.columnconfigure(1, weight=1)
+                    url_lbl.grid(row=0, column=0, sticky="w", padx=(0, 8), pady=3)
+                    self.url_entry.grid(row=0, column=1, sticky="ew", pady=3)
+                    url_btn.grid(row=0, column=2, sticky="ew", padx=(6, 0), pady=3)
+                    out_lbl.grid(row=1, column=0, sticky="w", padx=(0, 8), pady=3)
+                    out_entry.grid(row=1, column=1, sticky="ew", pady=3)
+                    out_btn.grid(row=1, column=2, sticky="ew", padx=(6, 0), pady=3)
+                    key_lbl.grid(row=2, column=0, sticky="w", padx=(0, 8), pady=3)
+                    self.api_key_entry.grid(row=2, column=1, sticky="ew", pady=3)
+                    self.api_key_toggle_btn.grid(row=2, column=2, sticky="ew", padx=(6, 0), pady=3)
+                    preview_lbl.grid(row=3, column=1, columnspan=2, sticky="w", pady=(2, 0))
+
+            columns = 2 if content_width >= 880 else 1
             if layout[0] != columns:
                 layout[0] = columns
                 dimensions.grid_forget()
                 rules.grid_forget()
                 e.columnconfigure(0, weight=1)
-                e.columnconfigure(1, weight=0)
+                e.columnconfigure(1, weight=1 if columns == 2 else 0)
                 if columns == 2:
-                    e.columnconfigure(1, weight=1)
-                    dimensions.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
-                    rules.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
+                    dimensions.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
+                    rules.grid(row=0, column=1, sticky="nsew", padx=(12, 0))
                 else:
                     dimensions.grid(row=0, column=0, sticky="ew", padx=0)
-                    rules.grid(row=1, column=0, sticky="ew", padx=0, pady=(4, 0))
-                if not advanced_open.get():
-                    dimensions.grid_remove()
-                    rules.grid_remove()
-                for item in (dl, gallery, extra):
-                    item.grid_forget()
-                for col in range(3):
+                    rules.grid(row=1, column=0, sticky="ew", padx=0, pady=(8, 0))
+
+                dl.grid_forget()
+                gallery.grid_forget()
+                for col in range(2):
                     cards.columnconfigure(col, weight=1 if col < columns else 0, uniform="cards" if col < columns else "")
-                if columns == 3:
-                    for col, item in enumerate((dl, gallery, extra)):
-                        item.grid(row=0, column=col, sticky="nsew", padx=(0 if col == 0 else 4, 0 if col == 2 else 4), pady=(0, 8))
-                elif columns == 2:
-                    dl.grid(row=0, column=0, sticky="nsew", padx=(0, 6), pady=(0, 12))
-                    gallery.grid(row=0, column=1, sticky="nsew", padx=(6, 0), pady=(0, 12))
-                    extra.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 12))
+                if columns == 2:
+                    dl.grid(row=0, column=0, sticky="nsew", padx=(0, 5))
+                    gallery.grid(row=0, column=1, sticky="nsew", padx=(5, 0))
                 else:
-                    for row, item in enumerate((dl, gallery, extra)):
-                        item.grid(row=row, column=0, sticky="ew", pady=(0, 8))
+                    dl.grid(row=0, column=0, sticky="ew", pady=(0, t["gap_card"]))
+                    gallery.grid(row=1, column=0, sticky="ew")
+
         canvas.bind("<Configure>", resize)
+
         def wheel(event):
             if canvas.winfo_ismapped():
                 canvas.yview_scroll(-int(event.delta / 120) or (-1 if event.delta > 0 else 1), "units")
+
         self.root.bind("<MouseWheel>", wheel, add="+")
 
         def scroll_without_editing(event):
-            # Widget bindings run before ttk's class bindings, which otherwise
-            # change combobox/spinbox values on Windows when the wheel turns.
             if getattr(event, "num", None) in (4, 5):
                 canvas.yview_scroll(-1 if event.num == 4 else 1, "units")
             elif event.delta:
@@ -472,9 +715,10 @@ class CivitaiGui:
 
         protect_wheel(outer)
 
-        actions = ttk.Frame(footer)
+        actions = ttk.Frame(footer, style="Footer.TFrame")
         actions.pack(fill="x")
-        self.start_button = ttk.Button(actions, style="Primary.TButton", command=self._start)
+        self.start_button = ttk.Button(actions, style="Primary.TButton", image=self._icons["download"],
+                                       compound="left", command=self._start)
         self.start_button.pack(side="left")
         self.create_zip_var.trace_add("write", self._update_start_button_text)
         self._update_start_button_text()
@@ -486,25 +730,47 @@ class CivitaiGui:
         self.batch_button.pack(side="left", padx=(0, 8))
         ttk.Button(actions, text="Открыть папку", command=self._open_output).pack(side="right")
         ttk.Button(actions, text="Клавиши · F1", command=self._shortcut_help).pack(side="right", padx=(0, 8))
-        progress = ttk.Frame(footer)
+
+        progress = ttk.Frame(footer, style="Footer.TFrame")
         progress.pack(fill="x", pady=(8, 4))
-        self.progress_bar = ttk.Progressbar(progress, mode="indeterminate")
+        self.progress_bar = ttk.Progressbar(progress, mode="determinate", maximum=100, value=0)
         self.progress_bar.pack(side="left", fill="x", expand=True)
-        ttk.Label(progress, textvariable=self.progress_text_var).pack(side="right", padx=(10, 0))
-        info = ttk.Frame(footer)
-        info.pack(fill="x", pady=(0, 5))
-        status_label = ttk.Label(info, textvariable=self.status_var, anchor="w", justify="left")
+        ttk.Label(progress, textvariable=self.progress_text_var, style="Footer.TLabel").pack(side="right", padx=(10, 0))
+
+        info = ttk.Frame(footer, style="Footer.TFrame")
+        info.pack(fill="x", pady=(0, 4))
+        status_label = ttk.Label(info, textvariable=self.status_var, anchor="w", justify="left", style="Footer.TLabel")
         status_label.pack(side="left", fill="x", expand=True)
-        ttk.Label(info, textvariable=self.count_var, font=("Segoe UI Semibold", 10)).pack(side="right")
-        log_bar = ttk.Frame(footer)
-        log_bar.pack(fill="x", pady=(0, 3))
-        self._log_visible = True
-        self._log_toggle_btn = ttk.Button(log_bar, text="Свернуть журнал", command=self._toggle_log)
+        ttk.Label(info, textvariable=self.count_var, font=("Segoe UI Semibold", 10), style="Footer.TLabel").pack(side="right")
+
+        log_bar = ttk.Frame(footer, style="Footer.TFrame")
+        log_bar.pack(fill="x", pady=(2, 0))
+        self._log_visible = False
+        self._log_errors_only_var = tk.BooleanVar(value=False)
+        self._log_toggle_btn = ttk.Button(log_bar, text="Показать журнал", command=self._toggle_log)
         self._log_toggle_btn.pack(side="left")
-        ttk.Button(log_bar, text="Поиск в журнале", command=self._find_in_log).pack(side="left", padx=(6, 0))
-        ttk.Button(log_bar, text="Экспорт лога…", command=self._export_log).pack(side="left", padx=(6, 0))
-        self.log = scrolledtext.ScrolledText(footer, height=4, state="disabled", wrap="word", font=("Consolas", 9), background="#172b3b", foreground="#dce8f1", relief="flat", padx=10, pady=5)
-        self.log.pack(fill="x")
+        ttk.Button(log_bar, text="Поиск", command=self._find_in_log).pack(side="left", padx=(6, 0))
+        ttk.Checkbutton(
+            log_bar,
+            text="Только ошибки и пропуски",
+            variable=self._log_errors_only_var,
+            style="Footer.TCheckbutton",
+            command=self._render_log,
+        ).pack(side="left", padx=(10, 0))
+        ttk.Button(log_bar, text="Экспорт лога…", command=self._export_log).pack(side="right")
+
+        self.log = scrolledtext.ScrolledText(
+            footer,
+            height=6,
+            state="disabled",
+            wrap="word",
+            font=t["font_mono"],
+            background="#162638",
+            foreground="#dce8f1",
+            relief="flat",
+            padx=10,
+            pady=6,
+        )
         self.log.tag_configure("error", foreground="#ff9292")
         self.log.tag_configure("skip", foreground="#ffc078")
         self.log.tag_configure("ok", foreground="#7ce0b2")
@@ -525,9 +791,23 @@ class CivitaiGui:
             self._log_visible = False
             self._log_toggle_btn.configure(text="Показать журнал")
         else:
-            self.log.pack(fill="x")
+            self.log.pack(fill="x", pady=(4, 0))
             self._log_visible = True
             self._log_toggle_btn.configure(text="Свернуть журнал")
+
+    def _render_log(self) -> None:
+        errors_only = self._log_errors_only_var.get()
+        self.log.configure(state="normal")
+        self.log.delete("1.0", "end")
+        for line, tag in self._log_entries:
+            if errors_only and tag not in ("error", "skip"):
+                continue
+            if tag:
+                self.log.insert("end", line + "\n", tag)
+            else:
+                self.log.insert("end", line + "\n")
+        self.log.see("end")
+        self.log.configure(state="disabled")
 
     def _export_log(self) -> None:
         content = self.log.get("1.0", "end-1c")
@@ -1676,10 +1956,18 @@ class CivitaiGui:
         tag = None
         if any(k in low for k in ("ошибка", "error", "traceback", "failed")):
             tag = "error"
-        elif any(k in low for k in ("пропущ", "skip", "blocked")):
+        elif any(k in low for k in ("пропущ", "skip", "blocked", "warning")):
             tag = "skip"
         elif any(k in low for k in ("скачан", "готов", "сохранён", "created")):
             tag = "ok"
+        self._log_entries.append((line, tag))
+        if hasattr(self, "side_log_var"):
+            self._side_messages = (self._side_messages + [line])[-3:]
+            self.side_log_var.set("\n".join(self._side_messages))
+        if len(self._log_entries) > 2000:
+            self._log_entries = self._log_entries[-1500:]
+        if self._log_errors_only_var.get() and tag not in ("error", "skip"):
+            return
         self.log.configure(state="normal")
         if tag:
             self.log.insert("end", line + "\n", tag)
@@ -1692,6 +1980,9 @@ class CivitaiGui:
         self.log.configure(state="disabled")
 
     def _poll_events(self) -> None:
+        if hasattr(self, "_side_state_var"):
+            self._side_state_var.set("Загрузка идёт" if self.running else "Готов к загрузке")
+            self._side_queue_var.set("Выполняется: " + ("1" if self.running else "0"))
         try:
             while True:
                 event = self.events.get_nowait()
@@ -1827,6 +2118,9 @@ class CivitaiGui:
 
     def _finish_ui(self) -> None:
         self.running = False
+        if hasattr(self, "_side_state_var"):
+            self._side_state_var.set("Готов к загрузке")
+            self._side_queue_var.set("Выполняется: 0")
         self.batch_active = False
         self.repair_active = False
         self.repair_progress_folder = None
