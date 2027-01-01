@@ -398,7 +398,8 @@ class CivitaiDownloader:
         self.semaphore: Semaphore = Semaphore(self.semaphore_limit)
         # Repair is dominated by metadata pagination. Keep one shared API
         # request in flight and retain the limiter's 429 backoff/recovery.
-        self.api_limiter = ApiRateLimiter(interval=0.4) if getattr(args, "repair_downloads", False) else ApiRateLimiter()
+        self.api_limiter = (ApiRateLimiter(interval=0.4, max_in_flight=3)
+                            if getattr(args, "repair_downloads", False) else ApiRateLimiter(max_in_flight=3))
         self._completed_carousel_posts: set[str] = set()
         self._gallery_failed_image_ids: set[str] = set()
         self.author_blocklist = AuthorBlocklist(
@@ -1121,15 +1122,30 @@ class CivitaiDownloader:
             nonlocal extra_api_items
             max_new = getattr(self, "max_new_images", 0)
             max_tot = getattr(self, "max_images", 0)
-            for post_id in pending:
-                if mode_specific_info.get("_local_audit"):
-                    if max_new and self._quota_count() >= max_new:
-                        break
-                    if max_tot and self.images_downloaded_count >= max_tot:
-                        break
-                post_items = await load_post(post_id)
-                extra_api_items += len(post_items)
-                await queue.put((post_id, post_items))
+            pending_posts = iter(pending)
+
+            async def fetch_worker():
+                nonlocal extra_api_items
+                for post_id in pending_posts:
+                    if mode_specific_info.get("_local_audit"):
+                        if max_new and self._quota_count() >= max_new:
+                            break
+                        if max_tot and self.images_downloaded_count >= max_tot:
+                            break
+                    post_items = await load_post(post_id)
+                    extra_api_items += len(post_items)
+                    await queue.put((post_id, post_items))
+
+            # Overlap metadata response latency. The shared API limiter still
+            # spaces request starts and honors Retry-After globally.
+            fetchers = [asyncio.create_task(fetch_worker()) for _ in range(min(3, len(pending)))]
+            try:
+                await asyncio.gather(*fetchers)
+            finally:
+                for task in fetchers:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*fetchers, return_exceptions=True)
             for _ in range(worker_count):
                 await queue.put(None)
 
@@ -2830,7 +2846,7 @@ class CivitaiDownloader:
             if position:
                 self.logger.info("Resuming local post audit after post %s (%s remaining).", position, len(remaining))
             audit_started = time.monotonic()
-            self._report_stage_progress("carousels", len(local) - len(remaining), len(local), audit_started, force=True)
+            self._report_stage_progress("audit", len(local) - len(remaining), len(local), audit_started, force=True)
             idx = 0
             completed_before = len(local) - len(remaining)
             while idx < len(remaining):
@@ -2839,7 +2855,7 @@ class CivitaiDownloader:
                     break
                 if self.max_images and self.images_downloaded_count >= self.max_images:
                     break
-                batch_limit = 20
+                batch_limit = 50
                 if self.max_new_images:
                     rem_new = max(1, self.max_new_images - self._quota_count())
                     batch_limit = min(batch_limit, max(1, rem_new // 4))
@@ -2884,7 +2900,7 @@ class CivitaiDownloader:
                     if incomplete_posts:
                         cursor_blocked = True
                 number = completed_before + idx
-                self._report_stage_progress("carousels", number, len(local), audit_started)
+                self._report_stage_progress("audit", number, len(local), audit_started)
                 if number % 50 < len(batch) or number == len(local):
                     self.logger.info("Local post audit: %s/%s checked.", number, len(local))
             else:

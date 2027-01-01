@@ -45,8 +45,9 @@ def response_retry_seconds(response):
 
 
 class ApiRateLimiter:
-    def __init__(self, interval=0.6, max_wait=60.0, max_interval=10.0, max_attempts=6):
+    def __init__(self, interval=0.25, max_wait=60.0, max_interval=10.0, max_attempts=6, max_in_flight=1):
         self.semaphore = asyncio.Semaphore(1)
+        self.in_flight = asyncio.Semaphore(max(1, min(3, max_in_flight)))
         self.base_interval = interval
         self.interval = interval
         self.max_wait = max_wait
@@ -99,12 +100,15 @@ class ApiRateLimiter:
 
     async def _wait_for_slot(self):
         loop = asyncio.get_running_loop()
-        delay = max(self.paused_until - loop.time(),
-                    self.last_sent + self.interval - loop.time() if self.last_sent is not None else 0)
-        remaining_pause = self.paused_until - loop.time()
-        if remaining_pause > self.max_wait:
-            raise ApiRateLimitPaused(remaining_pause)
-        if delay > 0:
+        # A response may extend the global pause while this caller sleeps.
+        while True:
+            now = loop.time()
+            remaining_pause = self.paused_until - now
+            if remaining_pause > self.max_wait:
+                raise ApiRateLimitPaused(remaining_pause)
+            delay = max(remaining_pause, self.last_sent + self.interval - now if self.last_sent is not None else 0)
+            if delay <= 0:
+                break
             await asyncio.sleep(delay)
         self.last_sent = loop.time()
 
@@ -121,8 +125,9 @@ class ApiRateLimiter:
 
     async def _get_once(self, client, url, **kwargs):
         loop = asyncio.get_running_loop()
-        async with self.semaphore:
-            await self._wait_for_slot()
+        async with self.in_flight:
+            async with self.semaphore:
+                await self._wait_for_slot()
             response = await client.get(url, **kwargs)
             if response.status_code == 429:
                 try:
