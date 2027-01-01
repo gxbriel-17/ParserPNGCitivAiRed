@@ -19,6 +19,65 @@ ApplicationWindow {
     property int currentPage: 0
     property bool logExpanded: false
 
+    // Global Keyboard Shortcuts
+    Shortcut { sequence: "Ctrl+1"; onActivated: win.currentPage = 0 }
+    Shortcut { sequence: "Ctrl+2"; onActivated: win.currentPage = 1 }
+    Shortcut { sequence: "Ctrl+3"; onActivated: win.currentPage = 2 }
+    Shortcut { sequence: "Ctrl+4"; onActivated: win.currentPage = 3 }
+    Shortcut { sequence: "Ctrl+5"; onActivated: win.currentPage = 4 }
+    Shortcut { sequence: "Ctrl+6"; onActivated: win.currentPage = 5 }
+    Shortcut { sequence: "Ctrl+7"; onActivated: win.currentPage = 6 }
+    Shortcut {
+        sequence: "Ctrl+L"
+        onActivated: {
+            win.currentPage = 0
+            downloadPage.focusUrlField()
+        }
+    }
+    Shortcut {
+        sequence: "Ctrl+Shift+V"
+        onActivated: {
+            win.currentPage = 0
+            controller.pasteUrlFromClipboard()
+            toast.showToast("Ссылка вставлена из буфера", "info")
+        }
+    }
+    Shortcut {
+        sequence: "Ctrl+Return"
+        onActivated: {
+            if (controller.running) return
+            if (win.currentPage === 1 && controller.batchModel.rowCount() > 0)
+                controller.startBatch(false)
+            else if (win.currentPage === 0 && controller.urlValid)
+                controller.startDownload()
+        }
+    }
+    Shortcut {
+        sequence: "Ctrl+S"
+        onActivated: {
+            if (controller.saveSettings())
+                toast.showToast("Настройки сохранены", "success")
+        }
+    }
+    Shortcut { sequence: "Ctrl+J"; onActivated: win.logExpanded = !win.logExpanded }
+    Shortcut {
+        sequence: "Ctrl+F"
+        onActivated: {
+            win.logExpanded = true
+            logSearchField.forceActiveFocus()
+            logSearchField.selectAll()
+        }
+    }
+    Shortcut { sequence: "Ctrl+T"; onActivated: controller.darkMode = !controller.darkMode }
+    Shortcut { sequence: "F1"; onActivated: shortcutDialog.open() }
+    Shortcut {
+        sequence: "Escape"
+        onActivated: {
+            if (shortcutDialog.opened) shortcutDialog.close()
+            else if (win.logExpanded) win.logExpanded = false
+        }
+    }
+
     Component.onCompleted: {
         Theme.darkMode = controller.darkMode
         Theme.animationsEnabled = controller.animationsEnabled
@@ -51,13 +110,13 @@ ApplicationWindow {
             compact: win.width < 1100
             currentIndex: win.currentPage
             items: [
-                { label: "Загрузка", icon: "↓" },
-                { label: "Пакетная загрузка", icon: "☰", badge: controller.batchModel.rowCount() > 0 ? String(controller.batchModel.rowCount()) : "" },
-                { label: "Фильтры", icon: "▽" },
-                { label: "ЧС промптов", icon: "⊘" },
-                { label: "ЧС авторов", icon: "⊗" },
-                { label: "История", icon: "◷" },
-                { label: "Настройки", icon: "⚙" }
+                { label: "Загрузка", icon: "↓", shortcut: "Ctrl+1" },
+                { label: "Пакетная загрузка", icon: "☰", shortcut: "Ctrl+2", badge: controller.batchModel.rowCount() > 0 ? String(controller.batchModel.rowCount()) : "" },
+                { label: "Фильтры", icon: "▽", shortcut: "Ctrl+3" },
+                { label: "ЧС промптов", icon: "⊘", shortcut: "Ctrl+4" },
+                { label: "ЧС авторов", icon: "⊗", shortcut: "Ctrl+5" },
+                { label: "История", icon: "◷", shortcut: "Ctrl+6" },
+                { label: "Настройки", icon: "⚙", shortcut: "Ctrl+7" }
             ]
             onNavigate: index => win.currentPage = index
         }
@@ -142,8 +201,14 @@ ApplicationWindow {
                     }
 
                     IconButton {
-                        glyph: Theme.darkMode ? "☀" : "🌙"
-                        tooltipText: Theme.darkMode ? "Светлая тема" : "Тёмная тема"
+                        glyph: "?"
+                        tooltipText: "Горячие клавиши (F1)"
+                        onClicked: shortcutDialog.open()
+                    }
+
+                    IconButton {
+                        glyph: Theme.darkMode ? "☼" : "☾"
+                        tooltipText: (Theme.darkMode ? "Светлая тема" : "Тёмная тема") + " (Ctrl+T)"
                         onClicked: controller.darkMode = !controller.darkMode
                     }
                 }
@@ -161,6 +226,7 @@ ApplicationWindow {
                     currentIndex: win.currentPage
 
                     DownloadPage {
+                        id: downloadPage
                         onOpenFilters: win.currentPage = 2
                         onOpenBatch: win.currentPage = 1
                     }
@@ -196,7 +262,20 @@ ApplicationWindow {
                         Layout.fillWidth: true
                         spacing: Theme.sp12
 
+                        Rectangle {
+                            width: 8; height: 8; radius: 4
+                            color: controller.running ? Theme.accent : Theme.success
+                        }
+                        Text {
+                            text: controller.running ? controller.currentOperation : "Готово к работе"
+                            font.family: Theme.fontFamily
+                            font.pixelSize: Theme.fontBody
+                            font.weight: Font.DemiBold
+                            color: Theme.textPrimary
+                        }
+
                         AppProgressBar {
+                            visible: controller.running
                             Layout.fillWidth: true
                             from: 0
                             to: controller.progressMax
@@ -205,12 +284,14 @@ ApplicationWindow {
                         }
 
                         Text {
+                            visible: controller.running
                             text: "Скачано: " + controller.downloadedCount + "  ·  Пропущено: " + controller.skippedCount + (controller.errorCount > 0 ? "  ·  Ошибок: " + controller.errorCount : "") + (controller.etaText.length > 0 ? "  ·  Осталось: " + controller.etaText : "")
                             font.family: Theme.fontFamily
                             font.pixelSize: Theme.fontCaption
                             font.weight: Font.Medium
                             color: Theme.textSecondary
                         }
+                        Item { visible: !controller.running; Layout.fillWidth: true }
 
                         AppButton {
                             variant: "danger"
@@ -228,6 +309,7 @@ ApplicationWindow {
 
                     RowLayout {
                         Layout.fillWidth: true
+                        visible: controller.running
                         Text {
                             text: controller.statusText
                             font.family: Theme.fontFamily
@@ -248,8 +330,9 @@ ApplicationWindow {
                             Layout.fillWidth: true
                             spacing: Theme.sp8
                             AppTextField {
+                                id: logSearchField
                                 Layout.preferredWidth: 240
-                                placeholderText: "Поиск в журнале…"
+                                placeholderText: "Поиск в журнале… (Ctrl+F)"
                                 onTextEdited: controller.logModel.setSearch(text)
                             }
                             AppCheckBox {
@@ -304,5 +387,57 @@ ApplicationWindow {
         anchors.bottom: parent.bottom
         anchors.bottomMargin: 84
         z: 100
+    }
+
+    AppDialog {
+        id: shortcutDialog
+        heading: "Горячие клавиши"
+        subtitle: "Быстрая навигация и управление без мыши"
+        width: 480
+        standardButtons: Dialog.Close
+
+        contentItem: ColumnLayout {
+            spacing: Theme.sp8
+            Repeater {
+                model: [
+                    { keys: "Ctrl + 1 … 7", desc: "Переключение разделов боковой панели" },
+                    { keys: "Ctrl + L", desc: "Перейти к полю URL модели" },
+                    { keys: "Ctrl + Shift + V", desc: "Вставить ссылку из буфера обмена" },
+                    { keys: "Ctrl + Enter", desc: "Начать загрузку / запустить пакет" },
+                    { keys: "Ctrl + S", desc: "Сохранить настройки" },
+                    { keys: "Ctrl + J", desc: "Открыть или скрыть журнал событий" },
+                    { keys: "Ctrl + F", desc: "Поиск по журналу событий" },
+                    { keys: "Ctrl + T", desc: "Переключить светлую / тёмную тему" },
+                    { keys: "F1 / Esc", desc: "Открыть справку / закрыть окно или журнал" }
+                ]
+                delegate: RowLayout {
+                    Layout.fillWidth: true
+                    spacing: Theme.sp12
+                    Rectangle {
+                        radius: Theme.r8
+                        color: Theme.surfaceSecondary
+                        border.width: 1
+                        border.color: Theme.border
+                        implicitWidth: 140
+                        implicitHeight: 28
+                        Text {
+                            anchors.centerIn: parent
+                            text: modelData.keys
+                            font.family: Theme.monoFamily
+                            font.pixelSize: 12
+                            font.weight: Font.DemiBold
+                            color: Theme.textPrimary
+                        }
+                    }
+                    Text {
+                        text: modelData.desc
+                        font.family: Theme.fontFamily
+                        font.pixelSize: Theme.fontBody
+                        color: Theme.textPrimary
+                        Layout.fillWidth: true
+                    }
+                }
+            }
+        }
     }
 }

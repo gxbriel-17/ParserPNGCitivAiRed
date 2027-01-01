@@ -11,6 +11,11 @@ ColumnLayout {
     signal openFilters()
     signal openBatch()
 
+    function focusUrlField() {
+        urlField.forceActiveFocus()
+        urlField.selectAll()
+    }
+
     spacing: Theme.sp12
 
     ScrollView {
@@ -189,7 +194,7 @@ ColumnLayout {
                     AppTextField {
                         Layout.fillWidth: true
                         text: controller.imageLimit
-                        validator: IntValidator { bottom: 0; top: 500000 }
+                        validator: IntValidator { bottom: 0; top: 100000 }
                         onTextEdited: controller.imageLimit = text
                     }
                 }

@@ -82,6 +82,7 @@ Rectangle {
                 label: modelData.label
                 iconGlyph: modelData.icon
                 badge: modelData.badge || ""
+                shortcutHint: modelData.shortcut || ""
                 compact: sidebar.compact
                 active: sidebar.currentIndex === index
                 onClicked: sidebar.navigate(index)

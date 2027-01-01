@@ -180,12 +180,16 @@ ScrollView {
             }
 
             delegate: Rectangle {
+                id: batchRowCard
                 width: queueList.width
                 height: 54
                 radius: Theme.r12
-                color: Theme.surfaceSecondary
+                color: rowHover.hovered ? Theme.surfaceHover : Theme.surfaceSecondary
                 border.width: 1
-                border.color: status === "failed" ? Theme.danger : (status === "done" ? Theme.success : Theme.border)
+                border.color: status === "failed" ? Theme.danger : (status === "done" ? Theme.success : (rowHover.hovered ? Theme.borderHover : Theme.border))
+                Behavior on color { ColorAnimation { duration: Theme.animFast } }
+                Behavior on border.color { ColorAnimation { duration: Theme.animFast } }
+                HoverHandler { id: rowHover }
 
                 RowLayout {
                     anchors.fill: parent

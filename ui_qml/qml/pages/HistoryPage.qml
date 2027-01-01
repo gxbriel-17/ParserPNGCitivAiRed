@@ -59,9 +59,12 @@ ColumnLayout {
                 width: histList.width
                 height: col.implicitHeight + Theme.sp16
                 radius: Theme.r12
-                color: Theme.surfaceSecondary
+                color: histHover.hovered ? Theme.surfaceHover : Theme.surfaceSecondary
                 border.width: 1
-                border.color: Theme.border
+                border.color: histHover.hovered ? Theme.borderHover : Theme.border
+                Behavior on color { ColorAnimation { duration: Theme.animFast } }
+                Behavior on border.color { ColorAnimation { duration: Theme.animFast } }
+                HoverHandler { id: histHover }
 
                 ColumnLayout {
                     id: col

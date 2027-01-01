@@ -15,12 +15,17 @@ ComboBox {
         onWheel: event => { event.accepted = false }
     }
 
+    HoverHandler {
+        cursorShape: control.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+    }
+
     background: Rectangle {
         radius: Theme.r12
-        color: control.hovered ? Theme.surfaceHover : Theme.surfaceSecondary
+        color: control.hovered ? Theme.surfaceHover : Theme.inputBg
         border.width: control.activeFocus ? 2 : 1
-        border.color: control.activeFocus ? Theme.borderFocus : Theme.inputBorder
+        border.color: control.activeFocus ? Theme.borderFocus : (control.hovered ? Theme.inputBorderHover : Theme.inputBorder)
         Behavior on color { ColorAnimation { duration: Theme.animFast } }
+        Behavior on border.color { ColorAnimation { duration: Theme.animFast } }
     }
 
     contentItem: Text {

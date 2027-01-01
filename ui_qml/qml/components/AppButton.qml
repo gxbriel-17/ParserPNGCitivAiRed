@@ -6,6 +6,7 @@ Button {
     id: control
     property string variant: "secondary" // "primary" | "secondary" | "ghost" | "danger"
     property bool large: false
+    property string tooltipText: ""
 
     implicitHeight: large ? Theme.btnHeightLg : Theme.btnHeight
     implicitWidth: Math.max(88, contentItem.implicitWidth + Theme.sp24)
@@ -13,6 +14,13 @@ Button {
     font.pixelSize: Theme.fontBody
     font.weight: variant === "primary" ? Font.DemiBold : Font.Medium
     hoverEnabled: true
+    scale: control.down ? 0.98 : 1.0
+
+    Behavior on scale { NumberAnimation { duration: 90; easing.type: Easing.OutCubic } }
+
+    HoverHandler {
+        cursorShape: control.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+    }
 
     background: Rectangle {
         radius: Theme.r12
@@ -34,15 +42,17 @@ Button {
                 if (control.hovered) return Theme.surfaceSecondary
                 return "transparent"
             }
-            // secondary
             if (control.down) return Theme.surfaceHover
             if (control.hovered) return Theme.surfaceHover
             return Theme.surfaceSecondary
         }
         border.width: control.activeFocus ? 2 : (control.variant === "secondary" ? 1 : 0)
-        border.color: control.activeFocus ? Theme.borderFocus : Theme.border
+        border.color: control.activeFocus ? Theme.borderFocus : (control.hovered ? Theme.borderHover : Theme.border)
 
         Behavior on color {
+            ColorAnimation { duration: Theme.animFast }
+        }
+        Behavior on border.color {
             ColorAnimation { duration: Theme.animFast }
         }
     }
@@ -60,5 +70,10 @@ Button {
         horizontalAlignment: Text.AlignHCenter
         verticalAlignment: Text.AlignVCenter
         elide: Text.ElideRight
+    }
+
+    AppTooltip {
+        visible: control.hovered && control.tooltipText.length > 0
+        text: control.tooltipText
     }
 }

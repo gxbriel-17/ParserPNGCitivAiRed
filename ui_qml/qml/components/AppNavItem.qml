@@ -7,6 +7,7 @@ Rectangle {
     property string label: ""
     property string badge: ""
     property string iconGlyph: "•"
+    property string shortcutHint: ""
     property bool active: false
     property bool compact: false
     signal clicked()
@@ -79,5 +80,10 @@ Rectangle {
         hoverEnabled: true
         cursorShape: Qt.PointingHandCursor
         onClicked: item.clicked()
+    }
+
+    AppTooltip {
+        visible: mouse.containsMouse && (item.compact || item.shortcutHint.length > 0)
+        text: item.shortcutHint.length > 0 ? (item.label + " (" + item.shortcutHint + ")") : item.label
     }
 }
