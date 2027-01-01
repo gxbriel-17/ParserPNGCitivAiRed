@@ -44,6 +44,7 @@ class FilterPolicy:
     include_words: Tuple[str, ...] = ()
     exclude_words: Tuple[str, ...] = ()
     gender: str = "any"
+    strict_gender: bool = False
     skip_prompt_blacklist: bool = True
     blocked_authors: Tuple[str, ...] = ()
     allow_unknown_rating: bool = False
@@ -77,7 +78,7 @@ class FilterPolicy:
             norm for value in self.blocked_authors if (norm := normalize_author_entry(str(value)))
         }
         object.__setattr__(self, "blocked_authors", tuple(sorted(normalized_authors)))
-        if not isinstance(self.require_meta, bool) or not isinstance(self.skip_prompt_blacklist, bool):
+        if not isinstance(self.strict_gender, bool) or not isinstance(self.require_meta, bool) or not isinstance(self.skip_prompt_blacklist, bool):
             raise ValueError("filter flags must be booleans")
         if self.allow_unknown_rating:
             raise ValueError("unknown ratings must fail closed")

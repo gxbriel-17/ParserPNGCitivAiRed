@@ -15,7 +15,7 @@ _TEXT_KEYS = {
     "url", "output", "quality", "sort", "period", "base_models", "username", "tag_ids",
     "orientation", "gender", "include_words", "exclude_words",
 }
-_BOOL_KEYS = {"require_meta", "save_meta", "create_zip", "skip_buzz", "skip_author_blacklist", "verify_existing_posts"}
+_BOOL_KEYS = {"require_meta", "save_meta", "create_zip", "skip_buzz", "skip_author_blacklist", "verify_existing_posts", "strict_gender"}
 _LEVELS = {1, 2, 4, 8, 16}
 _ENUMS = {
     "quality": {"Оригинал (HD)", "Быстрее (SD)"},

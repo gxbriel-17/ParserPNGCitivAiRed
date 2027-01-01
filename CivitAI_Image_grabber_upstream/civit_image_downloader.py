@@ -33,6 +33,9 @@ from core.api_rate_limiter import ApiRateLimiter, ApiRateLimitPaused
 from core.author_blocklist import AuthorBlocklist, parse_author_entries
 from core.gallery_recovery import GalleryRecoveryStore
 from core.model_info import write_model_info
+from core.blocklist import DEFAULT_CATEGORIES, MALE_STRICT_CATEGORY
+from core.prompt_filters import (blacklist_match, gender_rejection, gender_state,
+                                 matching_term, positive_prompt, safe_label)
 
 # Color Code
 RED = "\033[91m"
@@ -87,69 +90,12 @@ IMAGE_API_LIMIT: int = 200
 DEFAULT_API_RETRIES: int = 10
 DEFAULT_API_RETRY_MAX_WAIT: int = 60
 OPTIONAL_API_KEY: str = os.environ.get("CIVITAI_API_KEY", "").strip()
-DEFAULT_PROMPT_BLOCKLIST: Tuple[str, ...] = (
-    # Buzz and similar unwanted prompt tags.
-    "buzz", "need_buzz", "buzzing",
-    # Explicit male-character, male romance, and male-role markers.
-    "male", "males", "man", "men", "boy", "boys", "guy", "guys",
-    "1boy", "2boys", "3boys", "4boys", "5boys", "6+boys", "multiple boys",
-    "male focus", "male only", "solo male", "solo man", "mature male", "adult male",
-    "muscular male", "muscular man", "muscular guy", "bara", "gay", "yaoi", "boys love",
-    "bishounen", "bishonen", "shounen ai", "handsome man", "masculine male", "hunk",
-    "muscle daddy", "male model", "male character", "male protagonist", "male anatomy",
-    "male portrait", "male humanoid", "gentleman", "boyfriend", "husband", "father", "dad",
-    "brother", "son", "uncle", "grandfather", "stepfather", "step father", "stepbrother",
-    "step brother", "stepson", "grandson", "nephew",
-    # Futanari, traps, and related gender/character tags.
-    "futanari", "futa", "futanari girl", "futanari female", "futa girl", "futa on female",
-    "futa with futa", "dickgirl", "dick girl", "girl dick", "girl with penis",
-    "female with penis", "woman with penis", "penis on female", "penis girl",
-    "girl with a penis", "female penis", "shemale", "hermaphrodite", "newhalf", "new half",
-    "trap", "traps", "reverse trap", "otokonoko", "otoko no ko", "femboy", "femboys",
-    "fem boy", "femboy cock", "crossdresser", "crossdressing", "cross dressing",
-    "genderbend", "gender bender", "gender bend", "gender swap", "genderswap",
-    "gender transformation", "rule 63", "male to female", "mtf", "ladyboy",
-    "feminine male", "feminine man", "feminine boy", "androgynous male",
-    "male wearing female clothes",
-    # Furry and anthropomorphic animal content (intentionally excludes female furry prompts too).
-    "furry", "furries", "anthro", "anthropomorphic", "anthropomorphic animal", "furry male",
-    "furry female", "male furry", "female furry", "furry art", "furry character",
-    "furry humanoid", "fursona", "scalie", "scalies", "feral", "feral furry", "furry anthro",
-    "kemono", "beastman", "beastwoman", "beastfolk", "animal humanoid", "animal face",
-    "animal head", "animal snout", "wolf humanoid", "canine humanoid", "feline humanoid",
-    "anthro wolf", "anthro fox", "anthro cat", "anthro dog", "zoophilia", "bestiality",
-    # Male anatomy and bulge markers.
-    "penis", "penises", "dick", "dicks", "cock", "cocks", "phallus", "male genitalia",
-    "male genitals", "testicles", "scrotum", "erection", "erect penis", "veiny penis",
-    "huge penis", "large penis", "bulging penis", "bulge", "male bulge", "crotch bulge",
-    # Hyper-exaggerated anatomy and body-size fetish terms.
-    "hyper muscular", "hypermuscular", "muscle growth", "muscle inflation", "muscle fetish",
-    "hyper muscle", "hyper anatomy", "hyper proportions", "extreme proportions",
-    "exaggerated anatomy", "oversized muscles", "gigantic muscles", "hyper belly",
-    "belly inflation", "body inflation", "extreme obesity", "morbidly obese", "fat fetish",
-    "weight gain fetish", "vore", "macro fetish", "gigantic nipples", "enormous nipples",
-    "oversized nipples", "hyper nipples",
-    # Grotesque content.
-    "gore", "extreme gore", "guro", "dismemberment", "mutilation", "body horror", "scat",
-    "coprophilia", "feces", "defecation", "urination", "watersports", "vomit", "vomiting",
-    "necrophilia", "corpse fetish", "parasitic infestation",
-)
+DEFAULT_PROMPT_BLOCKLIST = tuple(word for name, words in DEFAULT_CATEGORIES.items()
+                                 if name != MALE_STRICT_CATEGORY for word in words)
 
 
-def _prompt_contains_any_term(prompt: str, terms: List[str]) -> bool:
-    """Match whole prompt terms/phrases without false positives inside other words."""
-    normalized_prompt = re.sub(r"[_-]+", " ", unicodedata.normalize("NFKC", str(prompt or "")).casefold())
-    for term in terms:
-        normalized_term = re.sub(r"[_-]+", " ", unicodedata.normalize("NFKC", str(term or "")).strip().casefold())
-        words = [word for word in normalized_term.split() if word]
-        if not words:
-            continue
-        # A leading count is part of common tags like 1girl/2boys, so allow a
-        # numeric prefix while still rejecting matches inside ordinary words.
-        pattern = r"(?:(?<!\w)|(?<=\d))" + r"[\W_]+".join(re.escape(word) for word in words) + r"(?!\w)"
-        if re.search(pattern, normalized_prompt):
-            return True
-    return False
+def _prompt_contains_any_term(prompt, terms):
+    return matching_term(prompt, terms) is not None
 
 def _optional_api_headers() -> Optional[Dict[str, str]]:
     """Auth headers for API requests only; never attach these to image CDN downloads."""
@@ -297,6 +243,7 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--prompt_blocklist_file", help="JSON array of active prompt blacklist terms.")
     parser.add_argument("--blocked_authors", help="Comma/whitespace-separated blocked author usernames, profile URLs, or numeric IDs.")
     parser.add_argument("--gender_filter", choices=["any", "female_only", "male_only"], default="any", help="Filter by gender keywords in positive prompt.")
+    parser.add_argument("--strict_gender", action="store_true", help="Require an explicit matching character marker.")
     parser.add_argument("--folder_name", help="Optional custom subfolder name instead of model_<id> or modelVersion_<id>.")
     parser.add_argument("--source_model_id", help="Parent model ID for source information.")
     parser.add_argument("--source_url", help="Original model or version URL for source information.")
@@ -401,12 +348,28 @@ class CivitaiDownloader:
         self.args = args
         self.logger = logging.getLogger('CivitaiDownloader')
         self.prompt_blocklist = DEFAULT_PROMPT_BLOCKLIST
+        self.prompt_categories = [
+            {"name": name, "words": list(words), "enabled": name != MALE_STRICT_CATEGORY}
+            for name, words in DEFAULT_CATEGORIES.items()
+        ]
+        self.filter_statistics = {"blacklist": {}, "gender": {}, "unknown": 0,
+                                  "mixed": 0, "empty": 0, "other": 0}
         if getattr(args, "prompt_blocklist_file", None):
             with open(args.prompt_blocklist_file, encoding="utf-8") as stream:
                 terms = json.load(stream)
-            if not isinstance(terms, list) or not all(isinstance(term, str) for term in terms):
-                raise ValueError("Prompt blocklist must be a JSON array of strings.")
-            self.prompt_blocklist = tuple(term.strip() for term in terms if term.strip())
+            if isinstance(terms, dict) and isinstance(terms.get("categories"), list):
+                categories = terms["categories"]
+                if not all(isinstance(c, dict) and isinstance(c.get("name"), str)
+                           and isinstance(c.get("words"), list)
+                           and all(isinstance(w, str) for w in c["words"]) for c in categories):
+                    raise ValueError("Invalid prompt blacklist categories.")
+                self.prompt_categories = categories
+                self.prompt_blocklist = tuple(w for c in categories if c.get("enabled", True) for w in c["words"])
+            elif isinstance(terms, list) and all(isinstance(term, str) for term in terms):
+                self.prompt_blocklist = tuple(term.strip() for term in terms if term.strip())
+                self.prompt_categories = [{"name": "Custom", "words": self.prompt_blocklist}]
+            else:
+                raise ValueError("Prompt blocklist must contain categories or an array of strings.")
         self._interactive_mode_flag = self.args.mode is None
 
         # --- Configuration ---
@@ -1845,9 +1808,6 @@ class CivitaiDownloader:
             self.logger.debug(f"DEBUG - Raw meta field type: {type(raw_meta)}")
             extracted_meta = extract_image_meta(first_item)
             self.logger.debug(f"DEBUG - Extracted meta keys: {list(extracted_meta.keys()) if extracted_meta else 'None'}")
-            if extracted_meta:
-                prompt_preview = extracted_meta.get("prompt", "")[:100]
-                self.logger.debug(f"DEBUG - Prompt preview: {prompt_preview}...")
         gallery_items = mode_specific_info.get("gallery_items")
         if gallery_items is not None:
             # Keep metadata for the whole API page, even when the download limit
@@ -1911,7 +1871,8 @@ class CivitaiDownloader:
                 if current_tag: # Update tags in DB if needed? Requires SELECT+UPDATE - skip for now. Pass.
                     pass # Simpler: Don't update tags on skipped items via this path.
             # Apply local filters before reserving a slot in the new-download limit.
-            filter_reason = self._filter_rejection_reason(item) if not should_skip else None
+            filter_evaluated = not should_skip
+            filter_reason = self._filter_rejection_reason(item) if filter_evaluated else None
             if not should_skip and filter_reason:
                 skip_reason = filter_reason
                 should_skip = True
@@ -1970,6 +1931,7 @@ class CivitaiDownloader:
                 self.logger.info(f"Reached maximum image limit ({self.max_images}). Stopping download.")
                 break
             # Update stats if skipped
+            self._record_filter_decision(item, skip_reason if should_skip else None, filter_evaluated)
             if should_skip:
                 post_id = item.get("postId")
                 if skip_reason in {"Already tracked", "Already present on disk"} and post_id is not None:
@@ -2007,6 +1969,38 @@ class CivitaiDownloader:
 
     def _item_matches_filters(self, item: Dict[str, Any]) -> bool:
         return self._filter_rejection_reason(item) is None
+
+    def _record_filter_decision(self, item, reason, evaluated):
+        """Record once at the scheduling decision, never during a repeated check."""
+        if not hasattr(self, "filter_statistics"):
+            self.filter_statistics = {"blacklist": {}, "gender": {}, "unknown": 0,
+                                      "mixed": 0, "empty": 0, "other": 0}
+        if not hasattr(self, "_filter_recorded_ids"):
+            self._filter_recorded_ids = set()
+        key = str(item.get("id"))
+        if key in self._filter_recorded_ids:
+            return
+        self._filter_recorded_ids.add(key)
+        stats = self.filter_statistics
+        if evaluated:
+            prompt = positive_prompt(extract_image_meta(item).get("prompt", "") or "")
+            if not prompt.strip():
+                stats["empty"] += 1
+            # Gender diagnostics describe items that reached the gender decision.
+            elif reason is None or reason.startswith("Gender filter ·"):
+                state = gender_state(prompt)
+                if state in {"unknown", "mixed"}:
+                    stats[state] += 1
+        if reason:
+            parts = reason.split(" · ", 2)
+            if parts[0] == "Prompt blacklist" and len(parts) > 1:
+                bucket, label = stats["blacklist"], parts[1]
+            elif parts[0] == "Gender filter" and len(parts) > 1:
+                bucket, label = stats["gender"], parts[1]
+            else:
+                stats["other"] += 1
+                return
+            bucket[label] = bucket.get(label, 0) + 1
 
     def _filter_rejection_reason(self, item: Dict[str, Any]) -> Optional[str]:
         """Apply local filters (author blacklist, browsing_levels, resolution, orientation, reactions, meta, prompt words)."""
@@ -2090,10 +2084,7 @@ class CivitaiDownloader:
             meta = extract_image_meta(item)
             if require_meta and (not meta or all(str(v).strip() == "" for v in meta.values())):
                 return "Missing metadata"
-            prompt_text = str(meta.get("prompt", "") or "")
-            # Some metadata exporters append the negative prompt to the prompt text.
-            # Never reject an image just because a forbidden word is listed as something to avoid.
-            prompt_text = re.split(r"(?im)\bnegative\s+prompt\s*:", prompt_text, maxsplit=1)[0]
+            prompt_text = positive_prompt(meta.get("prompt", "") or "")
             prompt_lower = unicodedata.normalize("NFKC", prompt_text).casefold()
             if include_raw.strip():
                 inc_words = [w.strip() for w in include_raw.split(",") if w.strip()]
@@ -2102,20 +2093,18 @@ class CivitaiDownloader:
             exclude_terms = [w.strip() for w in exclude_raw.split(",") if w.strip()]
             if exclude_terms and _prompt_contains_any_term(prompt_lower, exclude_terms):
                 return "Excluded prompt words"
-            # "male gaze" describes a viewpoint/style and often appears on female-only art.
-            # Remove that idiom before checking character-gender markers; other explicit male
-            # markers (for example "1boy" or "male focus") still reject the image.
-            character_prompt = re.sub(r"(?<!\w)male[\W_]+gaze(?!\w)", " ", prompt_lower)
-            if skip_prompt_blacklist and _prompt_contains_any_term(character_prompt, getattr(self, "prompt_blocklist", DEFAULT_PROMPT_BLOCKLIST)):
-                return "Prompt blacklist"
-            female_markers = r"\b(1girl|2girls|3girls|multiple girls|girl|girls|1woman|2women|female|woman|women|lady|ladies|female focus|yuri)\b"
-            male_markers = r"\b(1boy|2boys|3boys|multiple boys|boy|boys|1man|2men|male|man|men|guy|guys|male focus|bara|shota)\b"
-            has_female = bool(re.search(female_markers, character_prompt))
-            has_male = bool(re.search(male_markers, character_prompt))
-            if gender_filter == "female_only" and has_male:
-                return "Gender prompt filter"
-            elif gender_filter == "male_only" and has_female:
-                return "Gender prompt filter"
+            if skip_prompt_blacklist:
+                categories = getattr(self, "prompt_categories", None)
+                if categories is None:
+                    categories = [{"name": "Custom", "words": getattr(self, "prompt_blocklist", DEFAULT_PROMPT_BLOCKLIST)}]
+                match = blacklist_match(prompt_text, categories)
+                if match:
+                    category, term = match
+                    return f"Prompt blacklist · {safe_label(category)} · {safe_label(term)}"
+            reason = gender_rejection(gender_state(prompt_text), gender_filter,
+                                      getattr(self.args, "strict_gender", False))
+            if reason:
+                return f"Gender filter · {reason}"
 
         return None
 
@@ -2376,6 +2365,7 @@ class CivitaiDownloader:
                                   accepted.append(item)
                               else:
                                   self.skipped_reasons_summary[reason] = self.skipped_reasons_summary.get(reason, 0) + 1
+                                  self._record_filter_decision(item, reason, False)
                           items = accepted
                       if "gallery_items" in info and parent_result_key and info.get("_scope_versions") is not None:
                           items = [dict(item) for item in items]
@@ -4283,6 +4273,8 @@ class CivitaiDownloader:
 
         print("---------------------------------\n")
         self.logger.info(f"Run Stats Aggregated: Success={total_downloaded}, Skipped={total_skipped}, NoMeta={total_no_meta}, API Items={total_api_items}")
+        if hasattr(self, "filter_statistics"):
+            self.logger.info("Filter decisions: %s", json.dumps(self.filter_statistics, ensure_ascii=False))
         if total_no_meta and getattr(self.args, "gender_filter", "any") != "any":
             self.logger.warning(
                 "Gender filtering uses prompt keywords. %s downloaded image(s) had no metadata "
@@ -4293,6 +4285,7 @@ class CivitaiDownloader:
                 "scan-summary", downloaded=self.new_images_downloaded_count,
                 api_items=total_api_items, skipped=total_skipped,
                 limit=self.max_new_images, reasons=self.skipped_reasons_summary,
+                filter_statistics=getattr(self, "filter_statistics", {}),
             )
 
     def _check_mismatched_arguments(self) -> None:

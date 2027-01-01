@@ -182,6 +182,7 @@ class CivitaiGui:
         }
         self.orientation_var = tk.StringVar(value=self.settings.get("orientation", "Любая"))
         self.gender_var = tk.StringVar(value=self.settings.get("gender", "Любой"))
+        self.strict_gender_var = tk.BooleanVar(value=bool(self.settings.get("strict_gender", False)))
         self.min_width_var = tk.StringVar(value=str(self.settings.get("min_width", 0)))
         self.min_height_var = tk.StringVar(value=str(self.settings.get("min_height", 0)))
         self.min_reactions_var = tk.StringVar(value=str(self.settings.get("min_reactions", 0)))
@@ -231,6 +232,7 @@ class CivitaiGui:
             "browsing_levels": [lvl for lvl, var in self.level_vars.items() if var.get()],
             "orientation": self.orientation_var.get(),
             "gender": self.gender_var.get(),
+            "strict_gender": self.strict_gender_var.get(),
             "min_width": self.min_width_var.get().strip(),
             "min_height": self.min_height_var.get().strip(),
             "min_reactions": self.min_reactions_var.get().strip(),
@@ -542,6 +544,8 @@ class CivitaiGui:
 
         field(dimensions, 0, "Ориентация", ttk.Combobox(dimensions, textvariable=self.orientation_var, values=("Любая", "Портрет", "Альбом", "Квадрат"), state="readonly"))
         field(dimensions, 1, "Пол", ttk.Combobox(dimensions, textvariable=self.gender_var, values=("Любой", "Только девушки", "Только парни"), state="readonly"))
+        ttk.Checkbutton(dimensions, text="Строгая проверка", variable=self.strict_gender_var,
+                        style="Card.TCheckbutton").grid(row=5, column=0, columnspan=2, sticky="w")
         limits = ttk.Frame(dimensions, style="CardInner.TFrame")
         limits.grid(row=2, column=1, sticky="ew", pady=3)
         label(dimensions, "Минимумы").grid(row=2, column=0, sticky="w")
@@ -550,7 +554,7 @@ class CivitaiGui:
             ttk.Label(limits, text=title, style="Hint.TLabel").grid(row=0, column=col, sticky="w")
             ttk.Entry(limits, textvariable=var, width=6).grid(row=1, column=col, sticky="ew", padx=(0, 6))
         check(dimensions, "Только с метаданными генерации", self.require_meta_var).grid(row=3, column=0, columnspan=2, sticky="w", pady=(4, 2))
-        ttk.Label(dimensions, text="Пол определяется по словам в промпте; кадры без промпта тоже могут пройти.",
+        ttk.Label(dimensions, text="Проверяются текстовые теги positive prompt, без анализа пикселей. Строгий режим требует однозначного маркера.",
                   style="Hint.TLabel", wraplength=420).grid(row=4, column=0, columnspan=2, sticky="w")
 
         field(rules, 0, "Есть в промпте", ttk.Entry(rules, textvariable=self.include_words_var))
@@ -1083,7 +1087,7 @@ class CivitaiGui:
                 environment["CIVITAI_API_KEY"] = api_key
             cat_path, flat_path = self._blocklist_paths()
             if job.filter_policy.skip_prompt_blacklist:
-                BlocklistConfig.load(cat_path, fallback_flat_path=flat_path).sync_flat_blocklist(flat_path)
+                self._prepare_prompt_blocklist()
             failures = 0
             for number, (model_id, version_id, url) in enumerate(plan, 1):
                 if self.cancel_requested:
@@ -1120,7 +1124,7 @@ class CivitaiGui:
                 if complete_existing_only:
                     args.append("--complete_existing_only")
                 if job.filter_policy.skip_prompt_blacklist:
-                    args += ["--prompt_blocklist_file", str(flat_path)]
+                    args += ["--prompt_blocklist_file", str(self._active_prompt_path())]
                 self.events.put(("batch-status", number, len(plan), model_id, existing))
                 if self.cancel_requested:
                     break
@@ -1219,6 +1223,7 @@ class CivitaiGui:
                 include_words=parse_csv(self.include_words_var.get()),
                 exclude_words=parse_csv(self.exclude_words_var.get()),
                 gender=gender_map.get(self.gender_var.get(), "any"),
+                strict_gender=self.strict_gender_var.get(),
                 skip_prompt_blacklist=self.skip_buzz_var.get(),
                 blocked_authors=blocked_authors,
                 allow_unknown_rating=False,
@@ -1281,9 +1286,7 @@ class CivitaiGui:
             try:
                 args = build_downloader_args(job, folder_name="repair") + ["--repair_downloads"]
                 if job.filter_policy.skip_prompt_blacklist:
-                    cat_path, flat_path = self._blocklist_paths()
-                    BlocklistConfig.load(cat_path, fallback_flat_path=flat_path).sync_flat_blocklist(flat_path)
-                    args += ["--prompt_blocklist_file", str(flat_path)]
+                    args += ["--prompt_blocklist_file", str(self._prepare_prompt_blocklist())]
             except (OSError, ValueError) as error:
                 self.events.put(("error", f"Не удалось подготовить восстановление: {error}"))
                 return
@@ -1386,11 +1389,7 @@ class CivitaiGui:
         args = build_downloader_args(effective_job, folder_name=safe_url_name)
         policy = effective_job.filter_policy
         if policy.skip_prompt_blacklist:
-            cat_path, flat_path = self._blocklist_paths()
-            config = BlocklistConfig.load(cat_path, fallback_flat_path=flat_path)
-            config.sync_flat_blocklist(flat_path)
-            args += ["--prompt_blocklist_file", str(flat_path)]
-            self._append_log(f"Чёрный список промптов: {len(config.active_words())} активных фраз.")
+            args += ["--prompt_blocklist_file", str(self._prepare_prompt_blocklist())]
         if (changed_output or changed_folder) and not job.redownload:
             self._append_log("Папка изменилась: повторно загружаю этот target, иначе SQLite пропустил бы готовые файлы.")
         self._append_log(
@@ -1579,6 +1578,14 @@ class CivitaiGui:
                     self.events.put(("log", f"Итог API · получено {event.get('api_items', 0)} · новых {event.get('downloaded', 0)} · пропущено {event.get('skipped', 0)}"))
                     for reason, count in sorted(event.get("reasons", {}).items(), key=lambda item: -item[1]):
                         self.events.put(("log", f"Пропуск · {labels.get(reason, reason)} · {count}"))
+                    stats = event.get("filter_statistics", {})
+                    if stats:
+                        for group, title in (("blacklist", "Чёрный список"), ("gender", "Фильтр пола")):
+                            for reason, count in stats.get(group, {}).items():
+                                self.events.put(("log", f"{title} · {reason} · {count}"))
+                        self.events.put(("log", f"Маркеры пола · неизвестны {stats.get('unknown', 0)} · "
+                            f"смешанные {stats.get('mixed', 0)} · пустой prompt {stats.get('empty', 0)} · "
+                            f"другие причины пропуска {stats.get('other', 0)}"))
                 else:
                     self.events.put(("log", f"Событие загрузчика не поддерживается: {event.get('type')}"))
             except (ValueError, KeyError, TypeError, json.JSONDecodeError) as error:
@@ -1644,6 +1651,16 @@ class CivitaiGui:
         cat_path = SETTINGS.parent / "prompt_blocklist_categories.json"
         flat_path = REPO_DIR / "prompt_blocklist.json"
         return cat_path, flat_path
+
+    def _active_prompt_path(self) -> Path:
+        return self._blocklist_paths()[0].with_name("prompt_blocklist_active.json")
+
+    def _prepare_prompt_blocklist(self) -> Path:
+        cat_path, flat_path = self._blocklist_paths()
+        config = BlocklistConfig.load(cat_path, fallback_flat_path=flat_path)
+        path = self._active_prompt_path()
+        config.save_active_categories(path)
+        return path
 
     def _author_blocklist_paths(self) -> tuple[Path, Path]:
         cfg_path = SETTINGS.parent / "author_blocklist.json"
@@ -1796,17 +1813,9 @@ class CivitaiGui:
 
         ttk.Label(
             top,
-            text="Категории и слова проверяются по границам слов (учитываются _ , - , пробелы и регистр). Отсутствие промпта не вызывает пропуск.",
+            text="Чёрный список проверяет positive prompt по границам слов. Категория «Мужчины — строгий режим» исключает дополнительные теги и не меняет фильтр пола. Пустой промпт проходит.",
             wraplength=720,
         ).pack(anchor="w", pady=(0, 8))
-
-        strict_var = tk.BooleanVar(value=strict_category.enabled)
-        def toggle_strict() -> None:
-            strict_category.enabled = strict_var.get()
-            refresh_categories(current_cat_index() or 0)
-
-        ttk.Checkbutton(top, text="Строгий режим для мужчин (также исключать неоднозначные теги)",
-                        variable=strict_var, command=toggle_strict).pack(anchor="w", pady=(0, 8))
 
         search_row = ttk.Frame(top)
         search_row.pack(fill="x", pady=(0, 8))
@@ -1856,7 +1865,6 @@ class CivitaiGui:
             if strict_category is None:
                 strict_category = config.add_category(MALE_STRICT_CATEGORY)
                 strict_category.enabled = False
-            strict_var.set(strict_category.enabled)
             cat_list.delete(0, "end")
             for c in config.categories:
                 prefix = "[✓] " if c.enabled else "[ ] "
@@ -1927,7 +1935,7 @@ class CivitaiGui:
 
         def on_save() -> None:
             config.save(cat_path)
-            config.sync_flat_blocklist(flat_path)
+            config.save_active_categories(self._active_prompt_path())
             self._append_log(f"Чёрный список сохранён: {len(config.active_words())} активных слов.")
             win.destroy()
 
