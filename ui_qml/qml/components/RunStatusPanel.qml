@@ -119,6 +119,24 @@ Rectangle {
             visible: controller.running || controller.currentOperation !== "Ожидание"
             Layout.fillWidth: true
             spacing: Theme.sp16
+            Text {
+                text: "Основные  " + controller.primaryCount + (controller.primaryLimit > 0 ? " / " + controller.primaryLimit : " · без лимита")
+                color: Theme.textPrimary
+                font.family: Theme.fontFamily
+                font.pixelSize: Theme.fontBody
+                font.weight: Font.Medium
+            }
+            Text {
+                text: "Докачка каруселей  +" + controller.carouselExtraCount
+                color: Theme.accent
+                font.family: Theme.fontFamily
+                font.pixelSize: Theme.fontBody
+            }
+        }
+        RowLayout {
+            visible: controller.running || controller.currentOperation !== "Ожидание"
+            Layout.fillWidth: true
+            spacing: Theme.sp16
             Repeater {
                 model: [
                     { label: "Скачано", value: controller.downloadedCount, tint: Theme.success },

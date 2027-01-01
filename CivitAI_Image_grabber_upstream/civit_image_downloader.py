@@ -1943,10 +1943,11 @@ class CivitaiDownloader:
             # The image limit is a soft boundary for a multi-image Gallery post:
             # once a post has an image within the limit, finish the other images
             # from that same post on this API page, even if that adds a few files.
+            extra_for_carousel = bool(mode_specific_info.get("_carousel_completion"))
             if not should_skip and new_limit and (self._quota_count() + len(tasks)) >= new_limit:
                 post_id = item.get("postId")
                 post_key = str(post_id) if post_id is not None else ""
-                if post_key not in selected_carousel_post_ids:
+                if not post_key or post_key not in selected_carousel_post_ids:
                     if not new_limit_logged:
                         self.logger.info(
                             f"New-image limit ({new_limit}) reached; "
@@ -1954,6 +1955,11 @@ class CivitaiDownloader:
                         )
                         new_limit_logged = True
                     continue
+                # A selected post can straddle the quota boundary on this page.
+                # Its remaining frames belong to completion, even before the
+                # separate post lookup runs.
+                if getattr(self.args, "separate_carousel_quota", False):
+                    extra_for_carousel = True
             # Preserve the upstream total-download limit as a hard limit.
             if not should_skip and self.max_images and (self.images_downloaded_count + len(tasks)) >= self.max_images:
                 self.logger.info(f"Reached maximum image limit ({self.max_images}). Stopping download.")
@@ -1963,10 +1969,9 @@ class CivitaiDownloader:
             if should_skip:
                 post_id = item.get("postId")
                 if skip_reason in {"Already tracked", "Already present on disk"} and post_id is not None:
-                    # Existing files count as a post already present in the run.
-                    # If this is a carousel, its other frames may occur later.
-                    selected_carousel_post_ids.add(str(post_id))
+                    # Old posts are eligible for completion only when requested.
                     if getattr(self.args, "verify_existing_posts", False):
+                        selected_carousel_post_ids.add(str(post_id))
                         mode_specific_info.setdefault("started_carousel_post_ids", set()).add(str(post_id))
                 if result_entry: result_entry['skipped_count'] += 1
                 if skip_reason: self.skipped_reasons_summary[skip_reason] = self.skipped_reasons_summary.get(skip_reason, 0) + 1
@@ -1974,7 +1979,7 @@ class CivitaiDownloader:
             # Create Download Task if not skipped
             self.scheduled_image_keys.add(image_key)
             tasks.append(self._handle_single_download(item, item_target_dir, current_tag, parent_result_key, model_id,
-                                                   bool(mode_specific_info.get("_carousel_completion"))))
+                                                   extra_for_carousel))
             post_id = item.get("postId")
             if post_id is not None:
                 selected_carousel_post_ids.add(str(post_id))

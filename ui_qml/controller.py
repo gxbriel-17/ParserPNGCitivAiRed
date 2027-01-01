@@ -1044,7 +1044,7 @@ class AppController(QObject):
             return
         self.saveSettings()
         folder_name = self._folder_name_for_job(job)
-        args = ["-u", str(DOWNLOADER), *build_downloader_args(job, folder_name=folder_name), "--separate_carousel_quota"]
+        args = ["-u", str(DOWNLOADER), *build_downloader_args(job, folder_name=folder_name)]
         if job.filter_policy.skip_prompt_blacklist:
             flat_path = self._settings_path.parent / "prompt_blocklist_active.json"
             self.promptModel._persist()

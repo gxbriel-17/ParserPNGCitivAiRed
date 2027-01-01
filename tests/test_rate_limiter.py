@@ -186,6 +186,32 @@ class BalancedVersionIntegrationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             asyncio.run(run(directory))
 
+    def test_quota_boundary_finishes_selected_post_on_same_page(self):
+        async def run(directory):
+            dl = make_downloader(directory, mode=2, separate_carousel_quota=True, max_new_images=3)
+            dl._get_result_entry = lambda *args: None
+            dl.check_if_image_downloaded = AsyncMock(side_effect=lambda image_id, *a, **kw: image_id == "1")
+            dl._adopt_existing_image = AsyncMock(return_value=False)
+            dl._filter_rejection_reason = lambda item: None
+            seen = []
+            async def download(item, target, tag, context, model, extra):
+                seen.append((item["id"], extra))
+                dl.new_images_downloaded_count += 1
+                if not extra:
+                    dl.primary_images_downloaded_count += 1
+            dl._handle_single_download = download
+            try:
+                items = [{"id": i, "postId": p} for i, p in
+                         [(1, 10), (2, 10), (3, 20), (4, 20), (5, 20), (6, 30)]]
+                await dl._process_api_items(items, directory, {})
+                self.assertEqual(seen, [(2, False), (3, False), (4, False), (5, True)])
+                self.assertEqual(dl._quota_count(), 3)
+                self.assertEqual(dl.new_images_downloaded_count, 4)
+            finally:
+                dl.db_conn.close()
+        with tempfile.TemporaryDirectory() as directory:
+            asyncio.run(run(directory))
+
     def test_legacy_index_stops_after_dry_pages_and_remembers_unmatched(self):
         async def run(directory):
             from core.gallery_recovery import GalleryRecoveryStore

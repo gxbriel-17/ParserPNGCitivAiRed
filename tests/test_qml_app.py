@@ -151,6 +151,7 @@ def test_status_panel_tracks_real_engine_events(tmp_path: Path, qapp):
     ctrl = AppController(settings_path=tmp_path / "settings.json")
     ctrl._reset_run_metrics("Загрузка галереи", "Подготовка", True, 500)
     ctrl._run_mode = "single"
+    ctrl._handle_line('GUI_EVENT {"type":"primary-count","count":12}')
     ctrl._handle_line('GUI_EVENT {"type":"download-count","count":12}')
     assert ctrl.downloadedCount == 12 and ctrl.progressValue == 12
     ctrl._handle_line('GUI_EVENT {"type":"page-progress","page":3,"downloaded":12,"skipped":4,"api_items":16}')

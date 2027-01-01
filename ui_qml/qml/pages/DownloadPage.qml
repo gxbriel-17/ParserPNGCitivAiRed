@@ -196,7 +196,7 @@ ColumnLayout {
                     Text { text: "Количество (0 — все)"; font.family: Theme.fontFamily; font.pixelSize: Theme.fontCaption; color: Theme.textSecondary }
                     AppTextField {
                         Layout.fillWidth: true
-                        tooltipText: "Максимум изображений для модели. 0 — без ограничения."
+                        tooltipText: "Количество новых основных изображений. Докачка выбранных каруселей идёт сверх лимита. 0 — без ограничения."
                         text: controller.imageLimit
                         validator: IntValidator { bottom: 0; top: 100000 }
                         onTextEdited: controller.imageLimit = text

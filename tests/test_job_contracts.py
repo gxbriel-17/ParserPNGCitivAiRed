@@ -111,6 +111,7 @@ class JobSpecTests(unittest.TestCase):
     def test_cli_args_are_derived_from_snapshot_without_secrets(self) -> None:
         job = self.make_job(target_dir="./downloads/model-123", workers=7, image_limit=0)
         args = build_downloader_args(job, folder_name="model-123")
+        self.assertIn("--separate_carousel_quota", args)
         pairs = {args[index]: args[index + 1] for index in range(len(args) - 1) if args[index].startswith("--")}
         self.assertEqual(pairs["--mode"], "4")
         self.assertEqual(pairs["--model_version_id"], "456")
