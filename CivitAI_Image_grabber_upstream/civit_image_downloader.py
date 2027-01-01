@@ -27,7 +27,7 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 from core.validator import validate_image_file, validate_video_file
-from core.http_security import trusted_url
+from core.http_security import CdnRedirectError, stream_civitai_cdn, trusted_url
 from core.gallery_policy import item_matches_gallery_scope
 from core.api_rate_limiter import ApiRateLimiter, ApiRateLimitPaused
 from core.author_blocklist import AuthorBlocklist, parse_author_entries
@@ -1454,7 +1454,7 @@ class CivitaiDownloader:
         try:
             async with self.semaphore:
                 client = await self._get_client()
-                async with client.stream("GET", target_url) as response:
+                async with stream_civitai_cdn(client, target_url) as response:
                     if 400 <= response.status_code < 500 and response.status_code not in RETRYABLE_STATUS_CODES:
                         return False, None, f"HTTP Client Error {response.status_code} {response.reason_phrase}" # Not retryable
                     response.raise_for_status() # Raises for >=400. Retry logic catches 5xx.
@@ -1505,7 +1505,15 @@ class CivitaiDownloader:
 
                     # Write to a same-volume temporary file, validate it, then expose it atomically.
                     part_path = final_image_path + ".part"
-                    progress_bar = tqdm(total=total_size, unit='B', unit_scale=True, desc=f"DL {os.path.basename(final_image_path)}", leave=False, dynamic_ncols=True)
+                    progress_bar = tqdm(
+                        total=total_size,
+                        unit='B',
+                        unit_scale=True,
+                        desc=f"DL {os.path.basename(final_image_path)}",
+                        leave=False,
+                        dynamic_ncols=True,
+                        disable=getattr(self.args, "gui_progress", False),
+                    )
                     downloaded_size = 0
                     try:
                         os.makedirs(final_dir, exist_ok=True)
@@ -1538,6 +1546,10 @@ class CivitaiDownloader:
                     return True, final_image_path, None
 
         # Exception Handling (Final/Non-Retryable)
+        except CdnRedirectError as e:
+            self.logger.warning("CDN redirect rejected for image %s: %s", image_id, e)
+            return False, None, str(e)
+
         except RetryError as e:
             reason = f"Max retries exceeded: {e}"
             self.logger.error(f"Download failed for {target_url} after retries: {e}")
@@ -2160,7 +2172,7 @@ class CivitaiDownloader:
              self.new_images_downloaded_count += 1
              if not carousel_extra:
                  self.primary_images_downloaded_count = getattr(self, "primary_images_downloaded_count", 0) + 1
-                 if getattr(self.args, "separate_carousel_quota", False) and getattr(self.args, "gui_progress", False):
+                 if getattr(self.args, "gui_progress", False):
                      _emit_gui_event("primary-count", count=self.primary_images_downloaded_count)
              progress = getattr(self, "_carousel_progress_state", None)
              if progress:

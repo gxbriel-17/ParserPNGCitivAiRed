@@ -1228,10 +1228,12 @@ class AppController(QObject):
         if not self._process:
             return
         chunk = bytes(self._process.readAllStandardOutput()).decode("utf-8", errors="replace")
-        self._stdout_buf += chunk
+        self._stdout_buf += chunk.replace("\r\n", "\n").replace("\r", "\n")
         while "\n" in self._stdout_buf:
             line, self._stdout_buf = self._stdout_buf.split("\n", 1)
-            self._handle_line(line.strip())
+            clean = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", line).strip()
+            if clean:
+                self._handle_line(clean)
 
     def _format_operation_label(self, stage: str) -> str:
         if self._run_mode == "batch" and self._batch_indices:
@@ -1279,7 +1281,7 @@ class AppController(QObject):
                 event = None
         if event:
             etype = event.get("type")
-            if etype in ("download-count", "primary-count", "page-progress", "stage-progress", "repair-folder", "repair-prepare", "scan-summary"):
+            if etype in ("download-count", "primary-count", "page-progress", "stage-progress", "repair-folder", "repair-prepare", "repair-index", "scan-summary"):
                 if etype == "download-count":
                     self._downloaded_count = int(event.get("count", self._downloaded_count))
                     if self._run_mode != "batch" and self._primary_limit:
@@ -1289,7 +1291,7 @@ class AppController(QObject):
                 elif etype == "primary-count":
                     self._primary_count = int(event.get("count", 0))
                 elif etype in ("page-progress", "scan-summary"):
-                    self._downloaded_count = int(event.get("downloaded", self._downloaded_count))
+                    self._downloaded_count = max(self._downloaded_count, int(event.get("downloaded", self._downloaded_count)))
                     self._skipped_count = int(event.get("skipped", self._skipped_count))
                     self._api_items_count = int(event.get("api_items", self._api_items_count))
                     self._page_count = int(event.get("page", self._page_count))
@@ -1302,10 +1304,16 @@ class AppController(QObject):
                     self._stage_done = int(event.get("done", 0))
                     self._stage_total = int(event.get("total", 0))
                     self._stage_rate = float(event.get("files_per_second", 0))
+                elif etype == "repair-index":
+                    self._stage_name = "Индексация старых файлов"
+                    self._stage_done = int(event.get("matched", 0))
+                    self._stage_total = int(event.get("total", 0))
+                    self._stage_rate = 0.0
                 else:
                     self._stage_name = "Восстановление каруселей"
                     self._stage_done = int(event.get("done", 0))
                     self._stage_total = int(event.get("total", 0))
+                    self._stage_rate = 0.0
                 stage_label = self._stage_name
                 if self._stage_total:
                     stage_label += f" ({self._stage_done}/{self._stage_total})"
