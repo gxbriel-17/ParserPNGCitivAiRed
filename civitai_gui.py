@@ -1385,7 +1385,7 @@ class CivitaiGui:
         if job.image_limit:
             self.status_var.set(f"Лимит: до {job.image_limit} новых изображений за этот запуск.")
         effective_job = replace(job, target_dir=str(image_folder), redownload=redownload)
-        args = build_downloader_args(effective_job, folder_name=safe_url_name) + ["--separate_carousel_quota"]
+        args = build_downloader_args(effective_job, folder_name=safe_url_name)
         policy = effective_job.filter_policy
         if policy.skip_prompt_blacklist:
             args += ["--prompt_blocklist_file", str(self._prepare_prompt_blocklist())]
