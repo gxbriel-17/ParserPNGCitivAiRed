@@ -169,8 +169,16 @@ class AppController(QObject):
         self._skipped_count = 0
         self._error_count = 0
         self._api_items_count = 0
+        self._stage_name = "Подготовка"
+        self._stage_done = 0
+        self._stage_total = 0
+        self._stage_rate = 0.0
+        self._primary_count = 0
+        self._page_count = 0
+        self._primary_limit = 0
         self._eta_text = ""
         self._run_started_at = 0.0
+        self._finished_at = 0.0
         self._run_mode = ""  # "single" | "repair" | "batch" | "zip"
         self._pending_zip_args: list[str] | None = None
         self._current_run_meta: dict = {}
@@ -632,6 +640,75 @@ class AppController(QObject):
     def etaText(self) -> str:
         return self._eta_text
 
+    @Property(str, notify=runStateChanged)
+    def stageName(self) -> str:
+        return self._stage_name
+
+    @Property(int, notify=runStateChanged)
+    def stageDone(self) -> int:
+        return self._stage_done
+
+    @Property(int, notify=runStateChanged)
+    def stageTotal(self) -> int:
+        return self._stage_total
+
+    @Property(float, notify=runStateChanged)
+    def stageRate(self) -> float:
+        return self._stage_rate
+
+    @Property(int, notify=runStateChanged)
+    def apiItemsCount(self) -> int:
+        return self._api_items_count
+
+    @Property(int, notify=runStateChanged)
+    def pageCount(self) -> int:
+        return self._page_count
+
+    @Property(int, notify=runStateChanged)
+    def primaryCount(self) -> int:
+        return self._primary_count
+
+    @Property(int, notify=runStateChanged)
+    def primaryLimit(self) -> int:
+        return self._primary_limit
+
+    @Property(int, notify=runStateChanged)
+    def batchDone(self) -> int:
+        return self._batch_pos if self._run_mode == "batch" else 0
+
+    @Property(int, notify=runStateChanged)
+    def batchTotal(self) -> int:
+        return len(self._batch_indices) if self._run_mode == "batch" else 0
+
+    @Property(int, notify=runStateChanged)
+    def elapsedSeconds(self) -> int:
+        end = self._finished_at or time.monotonic()
+        return max(0, int(end - self._run_started_at)) if self._run_started_at else 0
+
+    @Property(float, notify=runStateChanged)
+    def downloadRate(self) -> float:
+        return self._downloaded_count / max(1, self.elapsedSeconds)
+
+    @Slot()
+    def refreshRunClock(self) -> None:
+        if self._running:
+            self.runStateChanged.emit()
+
+    @Property(str, notify=runStateChanged)
+    def progressPercentText(self) -> str:
+        if self._progress_indeterminate and self._running:
+            return "…"
+        if self._progress_max <= 0:
+            return "0%"
+        pct = max(0, min(100, round(self._progress_value * 100.0 / self._progress_max)))
+        return f"{pct}%"
+
+    @Property(str, notify=runStateChanged)
+    def elapsedText(self) -> str:
+        if self._run_started_at <= 0 or (not self._running and self._downloaded_count == 0 and self._error_count == 0):
+            return ""
+        return _format_eta(time.monotonic() - self._run_started_at)
+
     @Property(str, notify=settingsChanged)
     def settingsFilePath(self) -> str:
         return str(self._settings_path)
@@ -1074,6 +1151,11 @@ class AppController(QObject):
             self._batch_active_folder = folder
             self._batch_active_key = key
             self._batch_job = job
+            self._downloaded_count = self._skipped_count = self._api_items_count = 0
+            self._primary_count = self._page_count = self._stage_done = self._stage_total = 0
+            self._stage_name = "Подготовка модели"
+            self._primary_limit = job.image_limit
+            self._eta_text = ""
             self.batchModel.update_row(row, status="running", error_text="")
             self._current_operation = f"Пакет {self._batch_pos + 1}/{len(self._batch_indices)} · {item.model_id}"
             self._status_text = item.url
@@ -1096,6 +1178,7 @@ class AppController(QObject):
 
         # Batch finished
         self._running = False
+        self._finished_at = time.monotonic()
         self._current_operation = "Пакет завершён"
         self._status_text = "Очередь пакетной загрузки обработана."
         self._progress_indeterminate = False
@@ -1131,8 +1214,13 @@ class AppController(QObject):
         self._skipped_count = 0
         self._error_count = 0
         self._api_items_count = 0
+        self._stage_name = "Подготовка"
+        self._stage_done = self._stage_total = self._primary_count = self._page_count = 0
+        self._stage_rate = 0.0
+        self._primary_limit = int(max_val) if op == "Загрузка галереи" and determinate else 0
         self._eta_text = ""
         self._run_started_at = time.monotonic()
+        self._finished_at = 0.0
         self.runStateChanged.emit()
 
     @Slot()
@@ -1158,7 +1246,39 @@ class AppController(QObject):
                 event = None
         if event:
             etype = event.get("type")
-            if etype == "run-progress":
+            if etype in ("download-count", "primary-count", "page-progress", "stage-progress", "repair-folder", "repair-prepare", "scan-summary"):
+                if etype == "download-count":
+                    self._downloaded_count = int(event.get("count", self._downloaded_count))
+                    if self._run_mode != "batch" and self._primary_limit:
+                        self._progress_value = min(self._primary_limit, self._downloaded_count)
+                    self._stage_name = "Загрузка изображений"
+                    self._stage_done = self._stage_total = 0
+                elif etype == "primary-count":
+                    self._primary_count = int(event.get("count", 0))
+                elif etype in ("page-progress", "scan-summary"):
+                    self._downloaded_count = int(event.get("downloaded", self._downloaded_count))
+                    self._skipped_count = int(event.get("skipped", self._skipped_count))
+                    self._api_items_count = int(event.get("api_items", self._api_items_count))
+                    self._page_count = int(event.get("page", self._page_count))
+                    self._stage_name = "Сканирование галереи"
+                    self._stage_done = self._stage_total = 0
+                    if self._run_mode == "single" and self._primary_limit:
+                        self._progress_value = min(self._primary_limit, self._downloaded_count)
+                elif etype == "stage-progress":
+                    self._stage_name = {"carousels": "Проверка каруселей", "organize": "Организация файлов"}.get(event.get("stage"), "Обработка")
+                    self._stage_done = int(event.get("done", 0))
+                    self._stage_total = int(event.get("total", 0))
+                    self._stage_rate = float(event.get("files_per_second", 0))
+                else:
+                    self._stage_name = "Восстановление каруселей"
+                    self._stage_done = int(event.get("done", 0))
+                    self._stage_total = int(event.get("total", 0))
+                self._status_text = f"Скачано: {self._downloaded_count} · Пропущено: {self._skipped_count} · API: {self._api_items_count}"
+                if self._primary_limit and self._downloaded_count >= 5 and self._run_mode == "single":
+                    remaining = max(0, self._primary_limit - self._downloaded_count)
+                    self._eta_text = f"~{_format_eta(remaining * (time.monotonic() - self._run_started_at) / self._downloaded_count)}" if remaining else ""
+                self.runStateChanged.emit()
+            elif etype == "run-progress":
                 self._downloaded_count = int(event.get("downloaded", self._downloaded_count))
                 self._skipped_count = int(event.get("skipped", self._skipped_count))
                 self._api_items_count = int(event.get("api_items", self._api_items_count))
@@ -1221,6 +1341,7 @@ class AppController(QObject):
             return
 
         self._running = False
+        self._finished_at = time.monotonic()
         self._progress_indeterminate = False
         if self._cancel_requested:
             status_label = "Остановлено пользователем"

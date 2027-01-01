@@ -45,7 +45,7 @@ ApplicationWindow {
     Shortcut {
         sequence: "Ctrl+Return"
         onActivated: {
-            if (controller.running) return
+            if (controller.running || shortcutDialog.opened || downloadPage.quickFiltersOpen() || batchPage.quickFiltersOpen()) return
             if (win.currentPage === 1 && controller.batchModel.rowCount() > 0)
                 controller.startBatch(false)
             else if (win.currentPage === 0 && controller.urlValid)
@@ -57,6 +57,26 @@ ApplicationWindow {
         onActivated: {
             if (controller.saveSettings())
                 toast.showToast("Настройки сохранены", "success")
+        }
+    }
+    Shortcut {
+        sequence: "Ctrl+Shift+F"
+        enabled: !shortcutDialog.opened && !downloadPage.quickFiltersOpen() && !batchPage.quickFiltersOpen() && (win.currentPage === 0 || win.currentPage === 1)
+        onActivated: {
+            if (win.currentPage === 0) downloadPage.showQuickFilters()
+            else batchPage.showQuickFilters()
+        }
+    }
+    Shortcut {
+        sequence: "Ctrl+Shift+Return"
+        enabled: controller.running
+        onActivated: controller.stopProcess()
+    }
+    Shortcut {
+        sequence: "Ctrl+Shift+O"
+        onActivated: {
+            if (win.currentPage === 1) controller.openBatchOutputFolder()
+            else controller.openOutputFolder()
         }
     }
     Shortcut { sequence: "Ctrl+J"; onActivated: win.logExpanded = !win.logExpanded }
@@ -230,7 +250,7 @@ ApplicationWindow {
                         onOpenFilters: win.currentPage = 2
                         onOpenBatch: win.currentPage = 1
                     }
-                    BatchPage { }
+                    BatchPage { id: batchPage }
                     FiltersPage {
                         onOpenPromptBlacklist: win.currentPage = 3
                         onOpenAuthorBlacklist: win.currentPage = 4
@@ -248,81 +268,25 @@ ApplicationWindow {
                 color: Theme.chromeBg
                 border.width: 1
                 border.color: Theme.border
-                implicitHeight: bottomCol.implicitHeight + Theme.sp16
+                implicitHeight: bottomCol.implicitHeight
 
                 ColumnLayout {
                     id: bottomCol
                     anchors.fill: parent
-                    anchors.margins: Theme.sp12
-                    anchors.leftMargin: Theme.sp24
-                    anchors.rightMargin: Theme.sp24
+                    anchors.margins: 0
                     spacing: Theme.sp8
 
-                    RowLayout {
-                        Layout.fillWidth: true
-                        spacing: Theme.sp12
-
-                        Rectangle {
-                            width: 8; height: 8; radius: 4
-                            color: controller.running ? Theme.accent : Theme.success
-                        }
-                        Text {
-                            text: controller.running ? controller.currentOperation : "Готово к работе"
-                            font.family: Theme.fontFamily
-                            font.pixelSize: Theme.fontBody
-                            font.weight: Font.DemiBold
-                            color: Theme.textPrimary
-                        }
-
-                        AppProgressBar {
-                            visible: controller.running
-                            Layout.fillWidth: true
-                            from: 0
-                            to: controller.progressMax
-                            value: controller.progressValue
-                            indeterminate: controller.progressIndeterminate
-                        }
-
-                        Text {
-                            visible: controller.running
-                            text: "Скачано: " + controller.downloadedCount + "  ·  Пропущено: " + controller.skippedCount + (controller.errorCount > 0 ? "  ·  Ошибок: " + controller.errorCount : "") + (controller.etaText.length > 0 ? "  ·  Осталось: " + controller.etaText : "")
-                            font.family: Theme.fontFamily
-                            font.pixelSize: Theme.fontCaption
-                            font.weight: Font.Medium
-                            color: Theme.textSecondary
-                        }
-                        Item { visible: !controller.running; Layout.fillWidth: true }
-
-                        AppButton {
-                            variant: "danger"
-                            text: "Остановить"
-                            visible: controller.running
-                            onClicked: controller.stopProcess()
-                        }
-
-                        AppButton {
-                            variant: "ghost"
-                            text: win.logExpanded ? "Скрыть журнал ▾" : "Журнал ▴"
-                            onClicked: win.logExpanded = !win.logExpanded
-                        }
-                    }
-
-                    RowLayout {
-                        Layout.fillWidth: true
-                        visible: controller.running
-                        Text {
-                            text: controller.statusText
-                            font.family: Theme.fontFamily
-                            font.pixelSize: Theme.fontCaption
-                            color: Theme.textSecondary
-                            Layout.fillWidth: true
-                            elide: Text.ElideRight
-                        }
+                    RunStatusPanel {
+                        logExpanded: win.logExpanded
+                        onToggleLog: win.logExpanded = !win.logExpanded
                     }
 
                     // Collapsible Log Drawer
                     ColumnLayout {
                         Layout.fillWidth: true
+                        Layout.leftMargin: Theme.sp24
+                        Layout.rightMargin: Theme.sp24
+                        Layout.bottomMargin: Theme.sp12
                         visible: win.logExpanded
                         spacing: Theme.sp8
 
@@ -404,6 +368,9 @@ ApplicationWindow {
                     { keys: "Ctrl + L", desc: "Перейти к полю URL модели" },
                     { keys: "Ctrl + Shift + V", desc: "Вставить ссылку из буфера обмена" },
                     { keys: "Ctrl + Enter", desc: "Начать загрузку / запустить пакет" },
+                    { keys: "Ctrl + Shift + Enter", desc: "Остановить текущую загрузку" },
+                    { keys: "Ctrl + Shift + F", desc: "Настроить фильтры изображений" },
+                    { keys: "Ctrl + Shift + O", desc: "Открыть папку сохранения" },
                     { keys: "Ctrl + S", desc: "Сохранить настройки" },
                     { keys: "Ctrl + J", desc: "Открыть или скрыть журнал событий" },
                     { keys: "Ctrl + F", desc: "Поиск по журналу событий" },
