@@ -72,7 +72,7 @@ ApplicationWindow {
             Rectangle {
                 Layout.fillWidth: true
                 implicitHeight: 54
-                color: Theme.surface
+                color: Theme.chromeBg
                 border.width: 1
                 border.color: Theme.border
 
@@ -164,7 +164,7 @@ ApplicationWindow {
             // Persistent Bottom Bar + Collapsible Log Drawer
             Rectangle {
                 Layout.fillWidth: true
-                color: Theme.surface
+                color: Theme.chromeBg
                 border.width: 1
                 border.color: Theme.border
                 implicitHeight: bottomCol.implicitHeight + Theme.sp16

@@ -9,9 +9,9 @@ Rectangle {
     property var items: []
     signal navigate(int index)
 
-    color: Theme.surface
+    color: Theme.sidebarBg
     border.width: 1
-    border.color: Theme.border
+    border.color: Theme.sidebarBorder
     implicitWidth: compact ? 68 : 232
 
     Behavior on implicitWidth { NumberAnimation { duration: Theme.animNormal; easing.type: Easing.OutCubic } }
@@ -49,7 +49,7 @@ Rectangle {
                     font.family: Theme.fontFamily
                     font.pixelSize: 15
                     font.weight: Font.DemiBold
-                    color: Theme.textPrimary
+                    color: Theme.sidebarText
                     Layout.fillWidth: true
                     elide: Text.ElideRight
                 }
@@ -59,7 +59,7 @@ Rectangle {
         Rectangle {
             Layout.fillWidth: true
             height: 1
-            color: Theme.border
+            color: Theme.sidebarBorder
             Layout.bottomMargin: Theme.sp4
         }
 
@@ -82,7 +82,7 @@ Rectangle {
             text: "Qt Quick · Core CLI"
             font.family: Theme.fontFamily
             font.pixelSize: 11
-            color: Theme.textSecondary
+            color: Theme.sidebarMuted
             Layout.leftMargin: Theme.sp8
             Layout.bottomMargin: Theme.sp4
         }

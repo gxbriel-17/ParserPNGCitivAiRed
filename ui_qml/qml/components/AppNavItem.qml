@@ -14,7 +14,7 @@ Rectangle {
     implicitHeight: 40
     Layout.fillWidth: true
     radius: Theme.r12
-    color: active ? Theme.accentSoft : (mouse.containsMouse ? Theme.surfaceHover : "transparent")
+    color: active ? Theme.sidebarActiveBg : (mouse.containsMouse ? Theme.sidebarHover : "transparent")
 
     Behavior on color { ColorAnimation { duration: Theme.animFast } }
 
@@ -28,7 +28,7 @@ Rectangle {
             text: item.iconGlyph
             font.family: Theme.fontFamily
             font.pixelSize: 15
-            color: item.active ? Theme.accent : Theme.textSecondary
+            color: item.active ? Theme.sidebarActiveText : Theme.sidebarMuted
             Layout.preferredWidth: 18
             horizontalAlignment: Text.AlignHCenter
         }
@@ -39,14 +39,14 @@ Rectangle {
             font.family: Theme.fontFamily
             font.pixelSize: Theme.fontBody
             font.weight: item.active ? Font.DemiBold : Font.Medium
-            color: item.active ? Theme.accent : Theme.textPrimary
+            color: item.active ? Theme.sidebarActiveText : Theme.sidebarText
             Layout.fillWidth: true
             elide: Text.ElideRight
         }
 
         Rectangle {
             visible: !item.compact && item.badge.length > 0
-            color: item.active ? Theme.accent : Theme.surfaceSecondary
+            color: item.active ? Theme.accent : Theme.sidebarHover
             radius: 10
             implicitWidth: badgeTxt.implicitWidth + 12
             implicitHeight: 20
@@ -57,7 +57,7 @@ Rectangle {
                 font.family: Theme.fontFamily
                 font.pixelSize: 11
                 font.weight: Font.DemiBold
-                color: item.active ? "#FFFFFF" : Theme.textSecondary
+                color: Theme.sidebarActiveText
             }
         }
     }
