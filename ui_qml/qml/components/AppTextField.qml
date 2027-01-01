@@ -25,7 +25,7 @@ TextField {
         border.color: {
             if (control.invalid) return Theme.danger
             if (control.activeFocus) return Theme.borderFocus
-            return Theme.border
+            return Theme.inputBorder
         }
         Behavior on border.color { ColorAnimation { duration: Theme.animFast } }
         Behavior on color { ColorAnimation { duration: Theme.animFast } }

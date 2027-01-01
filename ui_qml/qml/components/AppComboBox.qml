@@ -19,7 +19,7 @@ ComboBox {
         radius: Theme.r12
         color: control.hovered ? Theme.surfaceHover : Theme.surfaceSecondary
         border.width: control.activeFocus ? 2 : 1
-        border.color: control.activeFocus ? Theme.borderFocus : Theme.border
+        border.color: control.activeFocus ? Theme.borderFocus : Theme.inputBorder
         Behavior on color { ColorAnimation { duration: Theme.animFast } }
     }
 

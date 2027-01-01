@@ -18,6 +18,17 @@ Rectangle {
 
     Behavior on color { ColorAnimation { duration: Theme.animFast } }
 
+    Rectangle {
+        visible: item.active
+        width: 3
+        height: 20
+        radius: 2
+        color: Theme.accent
+        anchors.left: parent.left
+        anchors.leftMargin: 4
+        anchors.verticalCenter: parent.verticalCenter
+    }
+
     RowLayout {
         anchors.fill: parent
         anchors.leftMargin: Theme.sp12

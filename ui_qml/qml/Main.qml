@@ -82,12 +82,27 @@ ApplicationWindow {
                     anchors.rightMargin: Theme.sp24
                     spacing: Theme.sp12
 
-                    Text {
-                        text: (sidebar.items && sidebar.items[win.currentPage]) ? sidebar.items[win.currentPage].label : ""
-                        font.family: Theme.fontFamily
-                        font.pixelSize: Theme.fontCardTitle
-                        font.weight: Font.DemiBold
-                        color: Theme.textPrimary
+                    RowLayout {
+                        spacing: Theme.sp8
+                        Text {
+                            text: "Рабочее пространство"
+                            font.family: Theme.fontFamily
+                            font.pixelSize: Theme.fontBody
+                            color: Theme.textSecondary
+                        }
+                        Text {
+                            text: "›"
+                            font.family: Theme.fontFamily
+                            font.pixelSize: Theme.fontBody
+                            color: Theme.textSecondary
+                        }
+                        Text {
+                            text: (sidebar.items && sidebar.items[win.currentPage]) ? sidebar.items[win.currentPage].label : ""
+                            font.family: Theme.fontFamily
+                            font.pixelSize: Theme.fontCardTitle
+                            font.weight: Font.DemiBold
+                            color: Theme.textPrimary
+                        }
                     }
 
                     Item { Layout.fillWidth: true }

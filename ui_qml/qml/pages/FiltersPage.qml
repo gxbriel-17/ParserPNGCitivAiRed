@@ -115,17 +115,64 @@ ScrollView {
             Flow {
                 id: levelsFlow
                 Layout.fillWidth: true
-                spacing: Theme.sp12
+                spacing: Theme.sp8
                 property int refreshTick: 0
                 Connections {
                     target: controller
                     function onSettingsChanged() { levelsFlow.refreshTick++ }
                 }
-                AppCheckBox { text: "PG"; checked: (levelsFlow.refreshTick >= 0) && controller.hasLevel(1); onToggled: controller.setLevel(1, checked) }
-                AppCheckBox { text: "PG-13"; checked: (levelsFlow.refreshTick >= 0) && controller.hasLevel(2); onToggled: controller.setLevel(2, checked) }
-                AppCheckBox { text: "R"; checked: (levelsFlow.refreshTick >= 0) && controller.hasLevel(4); onToggled: controller.setLevel(4, checked) }
-                AppCheckBox { text: "X"; checked: (levelsFlow.refreshTick >= 0) && controller.hasLevel(8); onToggled: controller.setLevel(8, checked) }
-                AppCheckBox { text: "XXX"; checked: (levelsFlow.refreshTick >= 0) && controller.hasLevel(16); onToggled: controller.setLevel(16, checked) }
+                Repeater {
+                    model: [
+                        { lvl: 1, label: "PG" },
+                        { lvl: 2, label: "PG-13" },
+                        { lvl: 4, label: "R" },
+                        { lvl: 8, label: "X" },
+                        { lvl: 16, label: "XXX" }
+                    ]
+                    delegate: Rectangle {
+                        property bool active: (levelsFlow.refreshTick >= 0) && controller.hasLevel(modelData.lvl)
+                        radius: Theme.r12
+                        color: active ? Theme.accentSoft : Theme.surfaceSecondary
+                        border.width: 1
+                        border.color: active ? Theme.accent : Theme.inputBorder
+                        implicitWidth: pillRow.implicitWidth + Theme.sp16
+                        implicitHeight: Theme.btnHeight
+                        Behavior on color { ColorAnimation { duration: Theme.animFast } }
+                        RowLayout {
+                            id: pillRow
+                            anchors.centerIn: parent
+                            spacing: 6
+                            Rectangle {
+                                width: 16
+                                height: 16
+                                radius: 5
+                                color: active ? Theme.accent : Theme.surface
+                                border.width: 1
+                                border.color: active ? Theme.accent : Theme.inputBorder
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: "✓"
+                                    visible: active
+                                    color: "#FFFFFF"
+                                    font.pixelSize: 10
+                                    font.bold: true
+                                }
+                            }
+                            Text {
+                                text: modelData.label
+                                font.family: Theme.fontFamily
+                                font.pixelSize: Theme.fontBody
+                                font.weight: active ? Font.DemiBold : Font.Medium
+                                color: active ? Theme.accent : Theme.textPrimary
+                            }
+                        }
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: controller.setLevel(modelData.lvl, !active)
+                        }
+                    }
+                }
 
                 AppButton { text: "SFW"; onClicked: controller.setLevelPreset([1, 2]) }
                 AppButton { text: "Без XXX"; onClicked: controller.setLevelPreset([1, 2, 4, 8]) }

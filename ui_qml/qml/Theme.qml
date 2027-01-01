@@ -10,39 +10,40 @@ QtObject {
     readonly property int animFast: animationsEnabled ? 120 : 0
     readonly property int animNormal: animationsEnabled ? 180 : 0
 
-    // Layered surfaces (clear contrast between sidebar, canvas, chrome, cards, and inputs)
-    readonly property color bg: darkMode ? "#0F1218" : "#E8ECF3"
-    readonly property color chromeBg: darkMode ? "#151923" : "#F4F6FA"
-    readonly property color surface: darkMode ? "#1C212E" : "#FFFFFF"
-    readonly property color surfaceSecondary: darkMode ? "#252C3D" : "#EFF2F8"
-    readonly property color surfaceHover: darkMode ? "#2E374C" : "#E2E7F2"
+    // Designer layered palette: distinct cool-gray canvas, crisp cards, recessed input wells
+    readonly property color bg: darkMode ? "#0D1017" : "#DFE4EE"
+    readonly property color chromeBg: darkMode ? "#131722" : "#F3F5FA"
+    readonly property color surface: darkMode ? "#171C28" : "#FFFFFF"
+    readonly property color surfaceSecondary: darkMode ? "#22293A" : "#EAEEF6"
+    readonly property color surfaceHover: darkMode ? "#2B344A" : "#DCE2EE"
 
-    // Dedicated Sidebar palette (deep navy-slate anchor in both themes)
-    readonly property color sidebarBg: darkMode ? "#131722" : "#1B2336"
-    readonly property color sidebarBorder: darkMode ? "#262E42" : "#27314A"
+    // Deep midnight-indigo sidebar
+    readonly property color sidebarBg: darkMode ? "#111520" : "#171B2E"
+    readonly property color sidebarBorder: darkMode ? "#22293D" : "#252B45"
     readonly property color sidebarText: "#F1F5F9"
-    readonly property color sidebarMuted: "#94A3B8"
-    readonly property color sidebarHover: "#25304A"
-    readonly property color sidebarActiveBg: darkMode ? "#27355C" : "#2E4374"
+    readonly property color sidebarMuted: "#8E99B3"
+    readonly property color sidebarHover: "#222842"
+    readonly property color sidebarActiveBg: darkMode ? "#282E4F" : "#2D335B"
     readonly property color sidebarActiveText: "#FFFFFF"
 
     // Text & Borders
-    readonly property color textPrimary: darkMode ? "#F1F5F9" : "#141926"
-    readonly property color textSecondary: darkMode ? "#9AA5B8" : "#525E75"
-    readonly property color border: darkMode ? "#2D3548" : "#CFD7E6"
+    readonly property color textPrimary: darkMode ? "#F1F5F9" : "#151926"
+    readonly property color textSecondary: darkMode ? "#98A4BA" : "#556078"
+    readonly property color border: darkMode ? "#2B3448" : "#C8D1E2"
+    readonly property color inputBorder: darkMode ? "#36425C" : "#BFC9DC"
     readonly property color borderFocus: accent
 
-    // Brand & Semantic Accents
-    readonly property color accent: darkMode ? "#6E8BFF" : "#3B5BDB"
-    readonly property color accentHover: darkMode ? "#849DFF" : "#2F4CC4"
-    readonly property color accentPressed: darkMode ? "#5875F2" : "#263FA8"
-    readonly property color accentSoft: darkMode ? "#242E4D" : "#E8EEFF"
+    // Brand & Semantic Accents (Indigo-Violet)
+    readonly property color accent: darkMode ? "#7C8CFF" : "#5046E5"
+    readonly property color accentHover: darkMode ? "#93A0FF" : "#4238CA"
+    readonly property color accentPressed: darkMode ? "#6676F0" : "#372FB0"
+    readonly property color accentSoft: darkMode ? "#23284A" : "#ECEBFF"
     readonly property color success: darkMode ? "#34D399" : "#0D9488"
-    readonly property color successSoft: darkMode ? "#17332A" : "#E6F7F5"
+    readonly property color successSoft: darkMode ? "#163129" : "#E3F6F3"
     readonly property color warning: darkMode ? "#FBBF24" : "#D97706"
-    readonly property color warningSoft: darkMode ? "#362B16" : "#FEF5E7"
+    readonly property color warningSoft: darkMode ? "#362B16" : "#FEF3DC"
     readonly property color danger: darkMode ? "#F87171" : "#DC2626"
-    readonly property color dangerSoft: darkMode ? "#3B1E22" : "#FDECEC"
+    readonly property color dangerSoft: darkMode ? "#3B1E22" : "#FDE8E8"
 
     // Spacing scale: 4 / 8 / 12 / 16 / 24 / 32
     readonly property int sp4: 4

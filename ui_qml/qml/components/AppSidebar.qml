@@ -63,6 +63,19 @@ Rectangle {
             Layout.bottomMargin: Theme.sp4
         }
 
+        Text {
+            visible: !sidebar.compact
+            text: "РАБОЧЕЕ ПРОСТРАНСТВО"
+            font.family: Theme.fontFamily
+            font.pixelSize: 10
+            font.weight: Font.DemiBold
+            font.letterSpacing: 0.8
+            color: Theme.sidebarMuted
+            Layout.leftMargin: Theme.sp12
+            Layout.topMargin: Theme.sp4
+            Layout.bottomMargin: Theme.sp4
+        }
+
         Repeater {
             model: sidebar.items
             delegate: AppNavItem {
@@ -77,14 +90,32 @@ Rectangle {
 
         Item { Layout.fillHeight: true }
 
-        Text {
+        Rectangle {
             visible: !sidebar.compact
-            text: "Qt Quick · Core CLI"
-            font.family: Theme.fontFamily
-            font.pixelSize: 11
-            color: Theme.sidebarMuted
-            Layout.leftMargin: Theme.sp8
-            Layout.bottomMargin: Theme.sp4
+            Layout.fillWidth: true
+            radius: Theme.r12
+            color: Theme.sidebarHover
+            border.width: 1
+            border.color: Theme.sidebarBorder
+            implicitHeight: 48
+            ColumnLayout {
+                anchors.fill: parent
+                anchors.margins: Theme.sp8
+                spacing: 1
+                Text {
+                    text: "Локальный режим"
+                    font.family: Theme.fontFamily
+                    font.pixelSize: 12
+                    font.weight: Font.DemiBold
+                    color: Theme.sidebarText
+                }
+                Text {
+                    text: "Qt Quick · Windows"
+                    font.family: Theme.fontFamily
+                    font.pixelSize: 11
+                    color: Theme.sidebarMuted
+                }
+            }
         }
     }
 }
