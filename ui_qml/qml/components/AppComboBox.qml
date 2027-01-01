@@ -4,10 +4,15 @@ import ".."
 
 ComboBox {
     id: control
+    property string tooltipText: ""
     implicitHeight: Theme.inputHeight
     font.family: Theme.fontFamily
     font.pixelSize: Theme.fontBody
     hoverEnabled: true
+    AppTooltip {
+        visible: control.hovered && !control.popup.visible && control.tooltipText.length > 0
+        text: control.tooltipText
+    }
 
     // Prevent accidental wheel changes while scrolling pages
     WheelHandler {

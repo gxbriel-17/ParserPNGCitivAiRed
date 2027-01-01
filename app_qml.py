@@ -36,6 +36,7 @@ def main() -> int:
     engine, _ctrl = create_engine()
     if not engine.rootObjects():
         return 1
+    app.aboutToQuit.connect(_ctrl.saveSettings)
     return app.exec()
 
 

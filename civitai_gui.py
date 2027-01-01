@@ -1182,7 +1182,7 @@ class CivitaiGui:
             if not DOWNLOADER.exists():
                 raise ValueError(f"Не найден файл загрузчика приложения: {DOWNLOADER}")
             if not PYTHON.exists():
-                raise ValueError("Не найдено Python-окружение. Запусти файл Запустить_приложение.bat.")
+                raise ValueError("Не найдено Python-окружение. Запусти файл Запустить_QML.bat.")
             workers = int(self.workers_var.get())
             if not 1 <= workers <= 16:
                 raise ValueError("Параллельных загрузок должно быть от 1 до 16.")

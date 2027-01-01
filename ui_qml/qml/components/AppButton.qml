@@ -7,6 +7,7 @@ Button {
     property string variant: "secondary" // "primary" | "secondary" | "ghost" | "danger"
     property bool large: false
     property string tooltipText: ""
+    property string shortcutHint: ""
 
     implicitHeight: large ? Theme.btnHeightLg : Theme.btnHeight
     implicitWidth: Math.max(88, contentItem.implicitWidth + Theme.sp24)
@@ -75,5 +76,6 @@ Button {
     AppTooltip {
         visible: control.hovered && control.tooltipText.length > 0
         text: control.tooltipText
+        shortcut: control.shortcutHint
     }
 }

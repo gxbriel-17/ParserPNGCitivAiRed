@@ -8,7 +8,6 @@ ScrollView {
     id: page
     signal openPromptBlacklist()
     signal openAuthorBlacklist()
-
     clip: true
     contentWidth: availableWidth
 
@@ -16,44 +15,60 @@ ScrollView {
         width: page.availableWidth
         spacing: Theme.sp16
 
-        Text {
-            text: "Фильтры"
-            font.family: Theme.fontFamily
-            font.pixelSize: Theme.fontPageTitle
-            font.weight: Font.DemiBold
-            color: Theme.textPrimary
+        RowLayout {
+            Layout.fillWidth: true
+            ColumnLayout {
+                spacing: Theme.sp4
+                Text {
+                    text: "Фильтры"
+                    font.family: Theme.fontFamily
+                    font.pixelSize: Theme.fontPageTitle
+                    font.weight: Font.DemiBold
+                    color: Theme.textPrimary
+                }
+                Text {
+                    text: "Настройте отбор изображений перед загрузкой."
+                    font.family: Theme.fontFamily
+                    font.pixelSize: Theme.fontBody
+                    color: Theme.textSecondary
+                }
+            }
+            Item { Layout.fillWidth: true }
+            AppButton {
+                text: "Сохранить"
+                variant: "primary"
+                onClicked: {
+                    if (controller.saveSettings())
+                        toast.showToast("Настройки фильтров сохранены", "success")
+                }
+            }
         }
 
-        // Group 1: Basic filters
-        AppCard {
+        GridLayout {
             Layout.fillWidth: true
-            SectionHeader {
-                title: "Основные фильтры"
-                subtitle: "Определяют допустимые рейтинги, ориентацию, пол персонажей и минимальные параметры."
-            }
+            columns: page.availableWidth >= 820 ? 2 : 1
+            columnSpacing: Theme.sp16
+            rowSpacing: Theme.sp16
+            uniformCellWidths: true
 
-            GridLayout {
+            AppCard {
                 Layout.fillWidth: true
-                columns: page.availableWidth >= 820 ? 2 : 1
-                columnSpacing: Theme.sp16
-                rowSpacing: Theme.sp12
-
-                ColumnLayout {
-                    Layout.fillWidth: true
-                    spacing: Theme.sp4
-                    Text { text: "Пол персонажей"; font.family: Theme.fontFamily; font.pixelSize: Theme.fontCaption; color: Theme.textSecondary }
-                    AppComboBox {
-                        Layout.fillWidth: true
-                        model: ["Любой", "Только девушки", "Только парни"]
-                        currentIndex: Math.max(0, model.indexOf(controller.gender))
-                        onActivated: controller.gender = currentText
-                    }
+                Layout.fillHeight: true
+                cardPadding: Theme.sp24
+                SectionHeader {
+                    title: "Персонажи и формат"
+                    subtitle: "Отбор по тегам и ориентации"
                 }
-
                 ColumnLayout {
                     Layout.fillWidth: true
                     spacing: Theme.sp4
-                    Text { text: "Ориентация"; font.family: Theme.fontFamily; font.pixelSize: Theme.fontCaption; color: Theme.textSecondary }
+                    Text {
+                        text: "Ориентация"
+                        font.family: Theme.fontFamily
+                        font.pixelSize: Theme.fontCaption
+                        font.weight: Font.Medium
+                        color: Theme.textSecondary
+                    }
                     AppComboBox {
                         Layout.fillWidth: true
                         model: ["Любая", "Портрет", "Альбом", "Квадрат"]
@@ -61,47 +76,107 @@ ScrollView {
                         onActivated: controller.orientation = currentText
                     }
                 }
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: Theme.sp4
+                    Text {
+                        text: "Пол персонажей"
+                        font.family: Theme.fontFamily
+                        font.pixelSize: Theme.fontCaption
+                        font.weight: Font.Medium
+                        color: Theme.textSecondary
+                    }
+                    AppComboBox {
+                        Layout.fillWidth: true
+                        model: ["Любой", "Только девушки", "Только парни"]
+                        currentIndex: Math.max(0, model.indexOf(controller.gender))
+                        onActivated: controller.gender = currentText
+                    }
+                }
+                Rectangle {
+                    Layout.fillWidth: true
+                    implicitHeight: strictRow.implicitHeight + Theme.sp16
+                    radius: Theme.r12
+                    color: Theme.surfaceSecondary
+                    RowLayout {
+                        id: strictRow
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        anchors.leftMargin: Theme.sp12
+                        anchors.rightMargin: Theme.sp12
+                        spacing: Theme.sp8
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 2
+                            Text {
+                                text: "Строгий режим"
+                                font.family: Theme.fontFamily
+                                font.pixelSize: Theme.fontBody
+                                font.weight: Font.DemiBold
+                                color: Theme.textPrimary
+                            }
+                            Text {
+                                Layout.fillWidth: true
+                                text: "Требует однозначных маркеров пола."
+                                font.family: Theme.fontFamily
+                                font.pixelSize: Theme.fontCaption
+                                color: Theme.textSecondary
+                                wrapMode: Text.WordWrap
+                            }
+                        }
+                        AppSwitch {
+                            text: ""
+                            Accessible.name: "Строгий режим определения пола"
+                            checked: controller.strictGender
+                            enabled: controller.gender !== "Любой"
+                            onToggled: controller.strictGender = checked
+                        }
+                    }
+                }
+                Item { Layout.fillHeight: true; Layout.minimumHeight: 0 }
             }
 
-            AppSwitch {
-                text: "Строгий режим определения пола (требует явных тегов пола, отклоняет неясные кадры)"
-                checked: controller.strictGender
-                enabled: controller.gender !== "Любой"
-                onToggled: controller.strictGender = checked
-            }
-
-            GridLayout {
+            AppCard {
                 Layout.fillWidth: true
-                columns: page.availableWidth >= 680 ? 3 : 1
-                columnSpacing: Theme.sp12
-                rowSpacing: Theme.sp8
-
-                ColumnLayout {
+                Layout.fillHeight: true
+                cardPadding: Theme.sp24
+                SectionHeader {
+                    title: "Размер и реакции"
+                    subtitle: "Минимальные показатели изображения"
+                }
+                GridLayout {
                     Layout.fillWidth: true
-                    spacing: Theme.sp4
-                    Text { text: "Мин. ширина (px)"; font.family: Theme.fontFamily; font.pixelSize: Theme.fontCaption; color: Theme.textSecondary }
-                    AppTextField {
+                    columns: width >= 310 ? 2 : 1
+                    columnSpacing: Theme.sp12
+                    rowSpacing: Theme.sp8
+                    ColumnLayout {
                         Layout.fillWidth: true
-                        text: controller.minWidth
-                        validator: IntValidator { bottom: 0; top: 32768 }
-                        onTextEdited: controller.minWidth = text
+                        spacing: Theme.sp4
+                        Text { text: "Ширина, px"; font.family: Theme.fontFamily; font.pixelSize: Theme.fontCaption; color: Theme.textSecondary }
+                        AppTextField {
+                            Layout.fillWidth: true
+                            text: controller.minWidth
+                            validator: IntValidator { bottom: 0; top: 32768 }
+                            onTextEdited: controller.minWidth = text
+                        }
+                    }
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: Theme.sp4
+                        Text { text: "Высота, px"; font.family: Theme.fontFamily; font.pixelSize: Theme.fontCaption; color: Theme.textSecondary }
+                        AppTextField {
+                            Layout.fillWidth: true
+                            text: controller.minHeight
+                            validator: IntValidator { bottom: 0; top: 32768 }
+                            onTextEdited: controller.minHeight = text
+                        }
                     }
                 }
                 ColumnLayout {
                     Layout.fillWidth: true
                     spacing: Theme.sp4
-                    Text { text: "Мин. высота (px)"; font.family: Theme.fontFamily; font.pixelSize: Theme.fontCaption; color: Theme.textSecondary }
-                    AppTextField {
-                        Layout.fillWidth: true
-                        text: controller.minHeight
-                        validator: IntValidator { bottom: 0; top: 32768 }
-                        onTextEdited: controller.minHeight = text
-                    }
-                }
-                ColumnLayout {
-                    Layout.fillWidth: true
-                    spacing: Theme.sp4
-                    Text { text: "Мин. реакций"; font.family: Theme.fontFamily; font.pixelSize: Theme.fontCaption; color: Theme.textSecondary }
+                    Text { text: "Минимум реакций"; font.family: Theme.fontFamily; font.pixelSize: Theme.fontCaption; color: Theme.textSecondary }
                     AppTextField {
                         Layout.fillWidth: true
                         text: controller.minReactions
@@ -109,9 +184,24 @@ ScrollView {
                         onTextEdited: controller.minReactions = text
                     }
                 }
+                Text {
+                    Layout.fillWidth: true
+                    text: "Значение 0 отключает соответствующее ограничение."
+                    font.family: Theme.fontFamily
+                    font.pixelSize: Theme.fontCaption
+                    color: Theme.textSecondary
+                    wrapMode: Text.WordWrap
+                }
             }
+        }
 
-            Text { text: "Уровни рейтинга (browsingLevel)"; font.family: Theme.fontFamily; font.pixelSize: Theme.fontCaption; color: Theme.textSecondary }
+        AppCard {
+            Layout.fillWidth: true
+            cardPadding: Theme.sp24
+            SectionHeader {
+                title: "Возрастной рейтинг"
+                subtitle: "Выберите допустимые уровни контента."
+            }
             Flow {
                 id: levelsFlow
                 Layout.fillWidth: true
@@ -122,132 +212,98 @@ ScrollView {
                     function onSettingsChanged() { levelsFlow.refreshTick++ }
                 }
                 Repeater {
-                    model: [
-                        { lvl: 1, label: "PG" },
-                        { lvl: 2, label: "PG-13" },
-                        { lvl: 4, label: "R" },
-                        { lvl: 8, label: "X" },
-                        { lvl: 16, label: "XXX" }
-                    ]
+                    model: [{ lvl: 1, label: "PG" }, { lvl: 2, label: "PG-13" },
+                            { lvl: 4, label: "R" }, { lvl: 8, label: "X" }, { lvl: 16, label: "XXX" }]
                     delegate: Rectangle {
                         property bool active: (levelsFlow.refreshTick >= 0) && controller.hasLevel(modelData.lvl)
                         radius: Theme.r12
-                        color: active ? Theme.accentSoft : Theme.surfaceSecondary
-                        border.width: 1
+                        color: active ? Theme.accentSoft : Theme.inputBg
                         border.color: active ? Theme.accent : Theme.inputBorder
-                        implicitWidth: pillRow.implicitWidth + Theme.sp16
-                        implicitHeight: Theme.btnHeight
-                        Behavior on color { ColorAnimation { duration: Theme.animFast } }
-                        RowLayout {
-                            id: pillRow
+                        implicitWidth: chipText.implicitWidth + 34
+                        implicitHeight: 36
+                        Text {
+                            id: chipText
                             anchors.centerIn: parent
-                            spacing: 6
-                            Rectangle {
-                                width: 16
-                                height: 16
-                                radius: 5
-                                color: active ? Theme.accent : Theme.surface
-                                border.width: 1
-                                border.color: active ? Theme.accent : Theme.inputBorder
-                                Text {
-                                    anchors.centerIn: parent
-                                    text: "✓"
-                                    visible: active
-                                    color: "#FFFFFF"
-                                    font.pixelSize: 10
-                                    font.bold: true
-                                }
-                            }
-                            Text {
-                                text: modelData.label
-                                font.family: Theme.fontFamily
-                                font.pixelSize: Theme.fontBody
-                                font.weight: active ? Font.DemiBold : Font.Medium
-                                color: active ? Theme.accent : Theme.textPrimary
-                            }
+                            text: (parent.active ? "✓  " : "") + modelData.label
+                            font.family: Theme.fontFamily
+                            font.pixelSize: Theme.fontBody
+                            font.weight: Font.DemiBold
+                            color: parent.active ? Theme.accent : Theme.textSecondary
                         }
                         MouseArea {
                             anchors.fill: parent
                             cursorShape: Qt.PointingHandCursor
-                            onClicked: controller.setLevel(modelData.lvl, !active)
+                            onClicked: controller.setLevel(modelData.lvl, !parent.active)
                         }
                     }
                 }
-
-                AppButton { text: "SFW"; onClicked: controller.setLevelPreset([1, 2]) }
-                AppButton { text: "Без XXX"; onClicked: controller.setLevelPreset([1, 2, 4, 8]) }
-                AppButton { text: "Все"; onClicked: controller.setLevelPreset([1, 2, 4, 8, 16]) }
+            }
+            Flow {
+                Layout.fillWidth: true
+                spacing: Theme.sp8
+                AppButton { text: "SFW"; variant: "ghost"; onClicked: controller.setLevelPreset([1, 2]) }
+                AppButton { text: "Без XXX"; variant: "ghost"; onClicked: controller.setLevelPreset([1, 2, 4, 8]) }
+                AppButton { text: "Все"; variant: "ghost"; onClicked: controller.setLevelPreset([1, 2, 4, 8, 16]) }
             }
         }
 
-        // Group 2: Metadata
         AppCard {
             Layout.fillWidth: true
+            cardPadding: Theme.sp24
             SectionHeader {
-                title: "Метаданные и слова в промпте"
+                title: "Метаданные"
+                subtitle: "Дополнительная проверка слов в positive prompt"
             }
-
             AppSwitch {
-                text: "Только с метаданными генерации (пропускать картинки без промпта)"
+                text: "Требовать метаданные генерации"
                 checked: controller.requireMeta
                 onToggled: controller.requireMeta = checked
             }
-
             GridLayout {
                 Layout.fillWidth: true
-                columns: page.availableWidth >= 780 ? 2 : 1
+                columns: page.availableWidth >= 820 ? 2 : 1
                 columnSpacing: Theme.sp12
-                rowSpacing: Theme.sp8
-
                 AppTextField {
                     Layout.fillWidth: true
-                    placeholderText: "Обязательные слова (через запятую)"
+                    placeholderText: "Обязательные слова через запятую"
                     text: controller.includeWords
                     onTextEdited: controller.includeWords = text
                 }
                 AppTextField {
                     Layout.fillWidth: true
-                    placeholderText: "Исключить слова (через запятую)"
+                    placeholderText: "Исключить слова через запятую"
                     text: controller.excludeWords
                     onTextEdited: controller.excludeWords = text
                 }
             }
         }
 
-        // Group 3: Blacklists
         AppCard {
             Layout.fillWidth: true
+            cardPadding: Theme.sp24
             SectionHeader {
                 title: "Чёрные списки"
-                subtitle: "Фильтры применяются перед скачиванием. Пропуски учитываются в статистике и журнале."
+                subtitle: "Правила применяются перед скачиванием."
             }
-
             RowLayout {
                 Layout.fillWidth: true
                 AppSwitch {
-                    text: "Фильтр нежелательных промптов"
+                    text: "Промпты"
                     checked: controller.skipPromptBlacklist
                     onToggled: controller.skipPromptBlacklist = checked
                 }
                 Item { Layout.fillWidth: true }
-                AppButton {
-                    text: "Открыть редактор промптов →"
-                    onClicked: page.openPromptBlacklist()
-                }
+                AppButton { text: "Редактор промптов"; onClicked: page.openPromptBlacklist() }
             }
-
             RowLayout {
                 Layout.fillWidth: true
                 AppSwitch {
-                    text: "Чёрный список авторов"
+                    text: "Авторы"
                     checked: controller.skipAuthorBlacklist
                     onToggled: controller.skipAuthorBlacklist = checked
                 }
                 Item { Layout.fillWidth: true }
-                AppButton {
-                    text: "Открыть список авторов →"
-                    onClicked: page.openAuthorBlacklist()
-                }
+                AppButton { text: "Редактор авторов"; onClicked: page.openAuthorBlacklist() }
             }
         }
     }

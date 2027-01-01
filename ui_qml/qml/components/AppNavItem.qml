@@ -11,11 +11,19 @@ Rectangle {
     property bool active: false
     property bool compact: false
     signal clicked()
+    activeFocusOnTab: true
+    Accessible.role: Accessible.Button
+    Accessible.name: item.label
+    Keys.onReturnPressed: item.clicked()
+    Keys.onEnterPressed: item.clicked()
+    Keys.onSpacePressed: item.clicked()
 
     implicitHeight: 40
     Layout.fillWidth: true
     radius: Theme.r12
     color: active ? Theme.sidebarActiveBg : (mouse.containsMouse ? Theme.sidebarHover : "transparent")
+    border.width: activeFocus ? 2 : 0
+    border.color: Theme.accent
 
     Behavior on color { ColorAnimation { duration: Theme.animFast } }
 
@@ -83,7 +91,8 @@ Rectangle {
     }
 
     AppTooltip {
-        visible: mouse.containsMouse && (item.compact || item.shortcutHint.length > 0)
-        text: item.shortcutHint.length > 0 ? (item.label + " (" + item.shortcutHint + ")") : item.label
+        visible: mouse.containsMouse
+        text: item.label
+        shortcut: item.shortcutHint
     }
 }

@@ -4,6 +4,7 @@ import ".."
 
 Switch {
     id: control
+    property string tooltipText: ""
     font.family: Theme.fontFamily
     font.pixelSize: Theme.fontBody
     hoverEnabled: true
@@ -15,8 +16,8 @@ Switch {
         y: parent.height / 2 - height / 2
         radius: 12
         color: control.checked ? Theme.accent : (control.hovered ? Theme.surfaceHover : Theme.surfaceSecondary)
-        border.width: 1
-        border.color: control.checked ? Theme.accent : Theme.border
+        border.width: control.activeFocus ? 2 : 1
+        border.color: control.activeFocus ? Theme.borderFocus : (control.checked ? Theme.accent : Theme.border)
 
         Behavior on color { ColorAnimation { duration: Theme.animFast } }
 
@@ -37,5 +38,9 @@ Switch {
         color: control.enabled ? Theme.textPrimary : Theme.textSecondary
         verticalAlignment: Text.AlignVCenter
         leftPadding: control.indicator.width + Theme.sp8
+    }
+    AppTooltip {
+        visible: control.hovered && control.tooltipText.length > 0
+        text: control.tooltipText
     }
 }

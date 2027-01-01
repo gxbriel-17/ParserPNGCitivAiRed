@@ -22,6 +22,9 @@ Dialog {
         spacing: Theme.sp4
         visible: dialog.heading.length > 0
         Text {
+            Layout.leftMargin: Theme.sp24
+            Layout.rightMargin: Theme.sp24
+            Layout.topMargin: Theme.sp24
             text: dialog.heading
             font.family: Theme.fontFamily
             font.pixelSize: Theme.fontSection
@@ -29,6 +32,9 @@ Dialog {
             color: Theme.textPrimary
         }
         Text {
+            Layout.leftMargin: Theme.sp24
+            Layout.rightMargin: Theme.sp24
+            Layout.bottomMargin: Theme.sp8
             visible: dialog.subtitle.length > 0
             text: dialog.subtitle
             font.family: Theme.fontFamily

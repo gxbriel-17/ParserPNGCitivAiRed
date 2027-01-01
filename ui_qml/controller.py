@@ -1291,8 +1291,11 @@ class AppController(QObject):
                 elif etype == "primary-count":
                     self._primary_count = int(event.get("count", 0))
                 elif etype in ("page-progress", "scan-summary"):
-                    self._downloaded_count = max(self._downloaded_count, int(event.get("downloaded", self._downloaded_count)))
-                    self._skipped_count = int(event.get("skipped", self._skipped_count))
+                    # Page totals may include previously tracked files or a different
+                    # version's result entry. Only download-count counts new files.
+                    if etype == "scan-summary":
+                        self._downloaded_count = int(event.get("downloaded", self._downloaded_count))
+                    self._skipped_count = max(self._skipped_count, int(event.get("skipped", self._skipped_count)))
                     self._api_items_count = int(event.get("api_items", self._api_items_count))
                     self._page_count = int(event.get("page", self._page_count))
                     self._stage_name = "Сканирование галереи"
@@ -1311,7 +1314,7 @@ class AppController(QObject):
                     self._stage_rate = 0.0
                 else:
                     self._stage_name = "Восстановление каруселей"
-                    self._stage_done = int(event.get("done", 0))
+                    self._stage_done = max(0, int(event.get("done", 0)) - (1 if etype == "repair-folder" else 0))
                     self._stage_total = int(event.get("total", 0))
                     self._stage_rate = 0.0
                 stage_label = self._stage_name
@@ -1352,6 +1355,10 @@ class AppController(QObject):
             return
         self.logModel.append(line)
         changed = self._update_stage_from_log(line)
+        if changed:
+            self._stage_name = self._current_operation.split(" · ")[-1]
+            self._stage_done = self._stage_total = 0
+            self._stage_rate = 0.0
         if self.logModel.classify(line) == "error":
             self._error_count += 1
             changed = True

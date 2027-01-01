@@ -6,6 +6,8 @@ import "../components"
 
 ScrollView {
     id: page
+    function showQuickFilters() { quickFilters.openFilters() }
+    function quickFiltersOpen() { return quickFilters.isOpen() }
     clip: true
     contentWidth: availableWidth
 
@@ -36,12 +38,14 @@ ScrollView {
             variant: "primary"
             large: true
             text: "▶ Запустить пакет (" + queueList.count + ")"
+            tooltipText: "Запустить очередь с текущими фильтрами и папкой назначения."
+            shortcutHint: "Ctrl + Enter"
             enabled: !controller.running && queueList.count > 0 && controller.batchOutputDir.trim().length > 0
             onClicked: controller.startBatch(false)
         }
     }
 
-    QuickFilters { Layout.fillWidth: true }
+    QuickFilters { id: quickFilters; Layout.fillWidth: true }
 
     // Step 1: Folders & Links
     AppCard {
@@ -66,6 +70,7 @@ ScrollView {
                     spacing: Theme.sp8
                     AppTextField {
                         Layout.fillWidth: true
+                        tooltipText: "Сюда будут сохранены изображения пакетной загрузки."
                         text: controller.batchOutputDir
                         onTextEdited: controller.setBatchOutputDir(text)
                     }
@@ -83,11 +88,12 @@ ScrollView {
                     spacing: Theme.sp8
                     AppTextField {
                         Layout.fillWidth: true
+                        tooltipText: "Папка для поиска уже известных моделей. Файлы отсюда не перемещаются."
                         readOnly: true
                         text: controller.batchSourceDir
                     }
                     AppButton { text: "Папка…"; enabled: !controller.running; onClicked: controller.browseBatchSourceFolder() }
-                    AppButton { text: "Найти модели"; enabled: !controller.running; onClicked: controller.discoverBatchFromOutput() }
+                    AppButton { text: "Найти модели"; tooltipText: "Просканировать выбранную папку и добавить найденные модели в очередь."; enabled: !controller.running; onClicked: controller.discoverBatchFromOutput() }
                 }
             }
         }

@@ -1512,7 +1512,7 @@ class CivitaiDownloader:
                         desc=f"DL {os.path.basename(final_image_path)}",
                         leave=False,
                         dynamic_ncols=True,
-                        disable=getattr(self.args, "gui_progress", False),
+                        disable=getattr(getattr(self, "args", None), "gui_progress", False),
                     )
                     downloaded_size = 0
                     try:

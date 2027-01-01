@@ -4,6 +4,7 @@ import ".."
 
 CheckBox {
     id: control
+    property string tooltipText: ""
     font.family: Theme.fontFamily
     font.pixelSize: Theme.fontBody
     hoverEnabled: true
@@ -36,5 +37,9 @@ CheckBox {
         color: control.enabled ? Theme.textPrimary : Theme.textSecondary
         verticalAlignment: Text.AlignVCenter
         leftPadding: control.indicator.width + Theme.sp8
+    }
+    AppTooltip {
+        visible: control.hovered && control.tooltipText.length > 0
+        text: control.tooltipText
     }
 }

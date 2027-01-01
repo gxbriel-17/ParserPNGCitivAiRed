@@ -4,21 +4,42 @@ import ".."
 
 ToolTip {
     id: control
-    delay: 350
-    timeout: 4000
-    padding: Theme.sp8
+    property string shortcut: ""
+    delay: 550
+    timeout: 8000
+    padding: Theme.sp12
 
-    contentItem: Text {
-        text: control.text
-        font.family: Theme.fontFamily
-        font.pixelSize: Theme.fontCaption
-        color: Theme.textPrimary
+    contentItem: Column {
+        spacing: 6
+        Text {
+            width: Math.min(320, implicitWidth)
+            text: control.text
+            font.family: Theme.fontFamily
+            font.pixelSize: Theme.fontCaption
+            color: "#F2F4F8"
+            wrapMode: Text.WordWrap
+        }
+        Rectangle {
+            visible: control.shortcut.length > 0
+            width: hint.implicitWidth + 12
+            height: hint.implicitHeight + 6
+            radius: 5
+            color: "#394353"
+            Text {
+                id: hint
+                anchors.centerIn: parent
+                text: control.shortcut
+                font.family: Theme.monoFamily
+                font.pixelSize: 12
+                color: "#C7D8FF"
+            }
+        }
     }
 
     background: Rectangle {
-        radius: Theme.r8
-        color: Theme.surface
+        radius: Theme.r12
+        color: "#242A35"
         border.width: 1
-        border.color: Theme.border
+        border.color: "#465164"
     }
 }

@@ -10,6 +10,8 @@ ColumnLayout {
     property bool showApiKey: false
     signal openFilters()
     signal openBatch()
+    function showQuickFilters() { quickFilters.openFilters() }
+    function quickFiltersOpen() { return quickFilters.isOpen() }
 
     function focusUrlField() {
         urlField.forceActiveFocus()
@@ -56,7 +58,7 @@ ColumnLayout {
             }
         }
 
-        QuickFilters { Layout.fillWidth: true }
+        QuickFilters { id: quickFilters; Layout.fillWidth: true }
 
         // Source card
         AppCard {
@@ -181,6 +183,7 @@ ColumnLayout {
                     Text { text: "Качество"; font.family: Theme.fontFamily; font.pixelSize: Theme.fontCaption; color: Theme.textSecondary }
                     AppComboBox {
                         Layout.fillWidth: true
+                        tooltipText: "Оригинал сохраняет исходное качество. SD загружается быстрее."
                         model: ["Оригинал (HD)", "Быстрее (SD)"]
                         currentIndex: Math.max(0, model.indexOf(controller.quality))
                         onActivated: controller.quality = currentText
@@ -193,6 +196,7 @@ ColumnLayout {
                     Text { text: "Количество (0 — все)"; font.family: Theme.fontFamily; font.pixelSize: Theme.fontCaption; color: Theme.textSecondary }
                     AppTextField {
                         Layout.fillWidth: true
+                        tooltipText: "Максимум изображений для модели. 0 — без ограничения."
                         text: controller.imageLimit
                         validator: IntValidator { bottom: 0; top: 100000 }
                         onTextEdited: controller.imageLimit = text
@@ -241,6 +245,7 @@ ColumnLayout {
                     Text { text: "Потоки (1–16)"; font.family: Theme.fontFamily; font.pixelSize: Theme.fontCaption; color: Theme.textSecondary }
                     AppComboBox {
                         Layout.fillWidth: true
+                        tooltipText: "Число одновременных загрузок. При ошибках сети уменьшите значение."
                         model: ["1", "2", "3", "4", "5", "6", "8", "10", "12", "16"]
                         currentIndex: Math.max(0, model.indexOf(String(controller.workers)))
                         onActivated: controller.workers = parseInt(currentText)

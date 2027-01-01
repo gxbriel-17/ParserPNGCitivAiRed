@@ -17,3 +17,4 @@ downloads_rebuild/
 *.log
 
 .venv-audit/
+.venv-qml/

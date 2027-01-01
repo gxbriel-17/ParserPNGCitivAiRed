@@ -56,6 +56,57 @@ def test_theme_and_filter_settings_persistence(tmp_path: Path, qapp):
     assert ctrl2.hasLevel(4) and not ctrl2.hasLevel(16)
 
 
+def test_batch_paths_are_independent_and_persist(tmp_path: Path, qapp):
+    settings = tmp_path / "settings.json"
+    ctrl = AppController(settings_path=settings)
+    ctrl.outputDir = str(tmp_path / "downloads")
+    assert ctrl.batchOutputDir == ctrl.outputDir
+    ctrl.setBatchOutputDir(str(tmp_path / "downloads_rebuild"))
+    ctrl._batch_source_dir = str(tmp_path / "source")
+    assert ctrl.saveSettings()
+
+    restored = AppController(settings_path=settings)
+    assert restored.batchOutputDir == str(tmp_path / "downloads_rebuild")
+    assert restored.batchSourceDir == str(tmp_path / "source")
+    restored.useMainBatchFolder()
+    assert restored.batchOutputDir == restored.outputDir
+
+
+def test_settings_autosave_and_restore(tmp_path: Path, qapp, qtbot):
+    path = tmp_path / "settings.json"
+    ctrl = AppController(settings_path=path)
+    ctrl.imageLimit = "2468"
+    ctrl.workers = 12
+    ctrl.gender = "Только девушки"
+    ctrl.orientation = "Портрет"
+    ctrl.setLevelPreset([1, 2, 4])
+    ctrl.apiKey = "secret-session-only"
+    qtbot.waitUntil(lambda: path.exists(), timeout=4000)
+    restored = AppController(settings_path=path)
+    assert restored.imageLimit == "2468"
+    assert restored.workers == 12
+    assert restored.gender == "Только девушки"
+    assert restored.orientation == "Портрет"
+    assert restored.hasLevel(4) and not restored.hasLevel(8)
+    assert not restored.hasApiKey
+    assert "secret-session-only" not in path.read_text(encoding="utf-8")
+
+
+def test_incomplete_numeric_edit_does_not_block_other_settings(tmp_path: Path, qapp, qtbot):
+    path = tmp_path / "settings.json"
+    ctrl = AppController(settings_path=path)
+    ctrl.imageLimit = "42"
+    assert ctrl.saveSettings()
+    ctrl.imageLimit = ""
+    ctrl.workers = 9
+    qtbot.waitUntil(lambda: AppController(settings_path=path).workers == 9, timeout=4000)
+    assert AppController(settings_path=path).imageLimit == "0"
+    ctrl.imageLimit = "999999"
+    ctrl.workers = 10
+    qtbot.waitUntil(lambda: AppController(settings_path=path).workers == 10, timeout=4000)
+    assert AppController(settings_path=path).imageLimit == "0"
+
+
 def test_url_validation_and_blacklists_and_batch_queue(tmp_path: Path, qapp):
     ctrl = AppController(settings_path=tmp_path / "settings.json")
     ctrl.url = "https://invalid.example.com/foo"
@@ -94,3 +145,25 @@ def test_qprocess_stdout_progress_and_stop(tmp_path: Path, qapp, qtbot):
     assert ctrl.logModel.rowCount() >= 1
     ctrl.stopProcess()
     qtbot.waitUntil(lambda: not ctrl.running, timeout=5000)
+
+
+def test_status_panel_tracks_real_engine_events(tmp_path: Path, qapp):
+    ctrl = AppController(settings_path=tmp_path / "settings.json")
+    ctrl._reset_run_metrics("Загрузка галереи", "Подготовка", True, 500)
+    ctrl._run_mode = "single"
+    ctrl._handle_line('GUI_EVENT {"type":"download-count","count":12}')
+    assert ctrl.downloadedCount == 12 and ctrl.progressValue == 12
+    ctrl._handle_line('GUI_EVENT {"type":"page-progress","page":3,"downloaded":12,"skipped":4,"api_items":16}')
+    assert (ctrl.pageCount, ctrl.skippedCount, ctrl.apiItemsCount) == (3, 4, 16)
+    ctrl._handle_line('GUI_EVENT {"type":"stage-progress","stage":"carousels","done":2,"total":7,"files_per_second":1.5}')
+    assert (ctrl.stageDone, ctrl.stageTotal, ctrl.stageRate) == (2, 7, 1.5)
+    assert ctrl.stageName == "Проверка каруселей"
+    assert ctrl.primaryLimit == 500
+    ctrl._handle_line('GUI_EVENT {"type":"page-progress","page":4,"downloaded":120,"skipped":8,"api_items":200}')
+    assert ctrl.downloadedCount == 12  # Page totals can include old files.
+    ctrl._handle_line('GUI_EVENT {"type":"primary-count","count":10}')
+    assert ctrl.primaryCount == 10
+    ctrl._handle_line('GUI_EVENT {"type":"repair-index","matched":7,"total":20,"pages":2}')
+    assert (ctrl.stageDone, ctrl.stageTotal) == (7, 20)
+    ctrl._handle_line('GUI_EVENT {"type":"repair-folder","done":3,"total":5}')
+    assert (ctrl.stageDone, ctrl.stageTotal) == (2, 5)
