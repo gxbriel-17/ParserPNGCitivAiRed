@@ -51,7 +51,7 @@ if not "%REQ_HASH%"=="%CUR_HASH%" (
 )
 
 if exist "%REPO_DIR%\.venv\Scripts\pythonw.exe" (
-  start "" "%REPO_DIR%\.venv\Scripts\pythonw.exe" "%APP_DIR%civitai_gui.py"
+  start "" "%REPO_DIR%\.venv\Scripts\pythonw.exe" "%APP_DIR%app_qml.py"
 ) else (
-  start "Civitai Gallery Downloader" "%VENV_PY%" "%APP_DIR%civitai_gui.py"
+  start "Civitai Gallery Downloader" "%VENV_PY%" "%APP_DIR%app_qml.py"
 )

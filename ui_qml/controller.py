@@ -107,6 +107,8 @@ class AppController(QObject):
         # UI / Job state
         self._url = str(self._settings.get("url", ""))
         self._output_dir = str(self._settings.get("output", str(APP_DIR / "downloads")))
+        self._batch_destination = str(self._settings.get("batch_destination", "") or "")
+        self._batch_source_dir = str(self._settings.get("batch_source", "") or "")
         self._api_key = ""
         self._quality = str(self._settings.get("quality", "Оригинал (HD)"))
         self._workers = int(self._settings.get("workers", 5))
@@ -265,6 +267,50 @@ class AppController(QObject):
         if self._output_dir != val:
             self._output_dir = val
             self.settingsChanged.emit()
+
+    @Slot()
+    def openBatchOutputFolder(self) -> None:
+        folder = Path(self.batchOutputDir.strip() or APP_DIR / "downloads")
+        folder.mkdir(parents=True, exist_ok=True)
+        if sys.platform == "win32":
+            os.startfile(str(folder))
+        else:
+            subprocess.Popen(["xdg-open", str(folder)])
+
+    @Slot()
+    def browseBatchSourceFolder(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(None, "Выберите папку с моделями для поиска", self.batchSourceDir or str(APP_DIR))
+        if chosen:
+            self._batch_source_dir = chosen
+            self.settingsChanged.emit()
+
+    @Property(str, notify=settingsChanged)
+    def batchOutputDir(self) -> str:
+        return self._batch_destination or self._output_dir
+
+    @Property(bool, notify=settingsChanged)
+    def batchUsesMainFolder(self) -> bool:
+        return not bool(self._batch_destination)
+
+    @Property(str, notify=settingsChanged)
+    def batchSourceDir(self) -> str:
+        return self._batch_source_dir or str(Path(self._output_dir.strip() or APP_DIR / "downloads") / "Model_ID_Search")
+
+    @Slot(str)
+    def setBatchOutputDir(self, path: str) -> None:
+        self._batch_destination = path.strip()
+        self.settingsChanged.emit()
+
+    @Slot()
+    def useMainBatchFolder(self) -> None:
+        self._batch_destination = ""
+        self.settingsChanged.emit()
+
+    @Slot()
+    def browseBatchFolder(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(None, "Папка назначения пакетной загрузки", self.batchOutputDir or str(APP_DIR))
+        if chosen:
+            self.setBatchOutputDir(chosen)
 
     @Property(str, notify=settingsChanged)
     def apiKey(self) -> str:
@@ -664,6 +710,8 @@ class AppController(QObject):
         self._settings.update({
             "url": self._url.strip(),
             "output": self._output_dir.strip(),
+            "batch_destination": self._batch_destination,
+            "batch_source": self._batch_source_dir,
             "quality": self._quality,
             "workers": self._workers,
             "image_limit": self._image_limit,
@@ -789,7 +837,7 @@ class AppController(QObject):
 
     @Slot()
     def discoverBatchFromOutput(self) -> None:
-        src = Path(self._output_dir.strip() or APP_DIR / "downloads") / "Model_ID_Search"
+        src = Path(self.batchSourceDir)
         urls = discover_urls(src)
         if not urls:
             self.toastRequested.emit("В папке загрузок модели не найдены.", "warning")
@@ -956,7 +1004,7 @@ class AppController(QObject):
             self.toastRequested.emit("Нет неудачных заданий для повтора.", "info")
             return
         self.saveSettings()
-        dest = Path(self._output_dir.strip() or APP_DIR / "downloads").expanduser().resolve()
+        dest = Path(self.batchOutputDir.strip() or APP_DIR / "downloads").expanduser().resolve()
         dest.mkdir(parents=True, exist_ok=True)
         try:
             manifest = load_manifest(dest)

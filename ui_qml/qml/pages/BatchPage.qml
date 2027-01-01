@@ -20,7 +20,7 @@ ColumnLayout {
                 color: Theme.textPrimary
             }
             Text {
-                text: "Добавьте список ссылок или найдите модели из папки загрузок. Дубликаты отсеиваются автоматически."
+                text: "1) Выберите папку назначения  ·  2) Добавьте ссылки (или просканируйте папку)  ·  3) Нажмите «Запустить пакет»."
                 font.family: Theme.fontFamily
                 font.pixelSize: Theme.fontCaption
                 color: Theme.textSecondary
@@ -28,14 +28,63 @@ ColumnLayout {
         }
         Item { Layout.fillWidth: true }
         AppButton {
-            text: "Из папки downloads"
-            enabled: !controller.running
-            onClicked: controller.discoverBatchFromOutput()
+            variant: "primary"
+            large: true
+            text: "▶ Запустить пакет (" + queueList.count + ")"
+            enabled: !controller.running && queueList.count > 0 && controller.batchOutputDir.trim().length > 0
+            onClicked: controller.startBatch(false)
         }
     }
 
+    // Step 1: Folders & Links
     AppCard {
         Layout.fillWidth: true
+
+        SectionHeader {
+            title: "Шаг 1 · Папки и добавление моделей"
+        }
+
+        GridLayout {
+            Layout.fillWidth: true
+            columns: page.width >= 960 ? 2 : 1
+            columnSpacing: Theme.sp16
+            rowSpacing: Theme.sp8
+
+            ColumnLayout {
+                Layout.fillWidth: true
+                spacing: Theme.sp4
+                Text { text: "Папка назначения пакета (куда сохранять)"; font.family: Theme.fontFamily; font.pixelSize: Theme.fontCaption; color: Theme.textSecondary }
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: Theme.sp8
+                    AppTextField {
+                        Layout.fillWidth: true
+                        text: controller.batchOutputDir
+                        onTextEdited: controller.setBatchOutputDir(text)
+                    }
+                    AppButton { text: "Обзор…"; onClicked: controller.browseBatchFolder() }
+                    AppButton { text: "Открыть"; onClicked: controller.openBatchOutputFolder() }
+                }
+            }
+
+            ColumnLayout {
+                Layout.fillWidth: true
+                spacing: Theme.sp4
+                Text { text: "Поиск существующих моделей из папки"; font.family: Theme.fontFamily; font.pixelSize: Theme.fontCaption; color: Theme.textSecondary }
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: Theme.sp8
+                    AppTextField {
+                        Layout.fillWidth: true
+                        readOnly: true
+                        text: controller.batchSourceDir
+                    }
+                    AppButton { text: "Папка…"; enabled: !controller.running; onClicked: controller.browseBatchSourceFolder() }
+                    AppButton { text: "Найти модели"; enabled: !controller.running; onClicked: controller.discoverBatchFromOutput() }
+                }
+            }
+        }
+
         RowLayout {
             Layout.fillWidth: true
             spacing: Theme.sp8
@@ -54,13 +103,15 @@ ColumnLayout {
                     radius: Theme.r12
                     color: Theme.surfaceSecondary
                     border.width: batchInput.activeFocus ? 2 : 1
-                    border.color: batchInput.activeFocus ? Theme.borderFocus : Theme.border
+                    border.color: batchInput.activeFocus ? Theme.borderFocus : Theme.inputBorder
                 }
             }
             ColumnLayout {
                 spacing: Theme.sp8
                 AppButton {
-                    text: "Добавить"
+                    variant: "primary"
+                    text: "Добавить ссылки"
+                    enabled: batchInput.text.trim().length > 0
                     onClicked: {
                         var res = controller.batchModel.addUrls(batchInput.text)
                         if (res.added > 0) batchInput.text = ""
@@ -68,7 +119,7 @@ ColumnLayout {
                     }
                 }
                 AppButton {
-                    text: "Из буфера"
+                    text: "Вставить из буфера"
                     onClicked: {
                         var clip = controller.clipboardText()
                         var res = controller.batchModel.addUrls(clip)
@@ -77,34 +128,32 @@ ColumnLayout {
                 }
             }
         }
+    }
+
+    // Step 2: Queue
+    AppCard {
+        Layout.fillWidth: true
+        Layout.fillHeight: true
 
         RowLayout {
             Layout.fillWidth: true
             spacing: Theme.sp8
-            AppButton {
-                variant: "primary"
-                text: "Запустить очередь"
-                enabled: !controller.running && controller.batchModel.rowCount() > 0
-                onClicked: controller.startBatch(false)
-            }
-            AppButton {
-                text: "Повторить ошибки"
-                enabled: !controller.running && controller.batchModel.rowCount() > 0
-                onClicked: controller.startBatch(true)
+            SectionHeader {
+                title: "Шаг 2 · Очередь загрузки (" + queueList.count + ")"
             }
             Item { Layout.fillWidth: true }
             AppButton {
+                text: "Повторить ошибки"
+                enabled: !controller.running && queueList.count > 0
+                onClicked: controller.startBatch(true)
+            }
+            AppButton {
                 variant: "danger"
                 text: "Очистить список"
-                enabled: !controller.running && controller.batchModel.rowCount() > 0
+                enabled: !controller.running && queueList.count > 0
                 onClicked: controller.batchModel.clear()
             }
         }
-    }
-
-    AppCard {
-        Layout.fillWidth: true
-        Layout.fillHeight: true
 
         ListView {
             id: queueList
@@ -119,7 +168,7 @@ ColumnLayout {
                 visible: queueList.count === 0
                 iconGlyph: "☰"
                 title: "Очередь пуста"
-                description: "Вставьте ссылки на модели выше или нажмите «Из папки downloads»."
+                description: "Вставьте ссылки на модели выше или нажмите «Найти модели» для сканирования папки."
             }
 
             delegate: Rectangle {

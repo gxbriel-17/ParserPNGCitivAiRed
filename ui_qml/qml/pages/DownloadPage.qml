@@ -270,9 +270,7 @@ ColumnLayout {
                 id: advBox
                 Layout.fillWidth: true
                 spacing: Theme.sp8
-                visible: opacity > 0.01
-                opacity: page.advancedOpen ? 1.0 : 0.0
-                Behavior on opacity { NumberAnimation { duration: Theme.animNormal } }
+                visible: page.advancedOpen
 
                 GridLayout {
                     Layout.fillWidth: true
