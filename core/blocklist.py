@@ -5,6 +5,8 @@ import os
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+MALE_STRICT_CATEGORY = "Мужчины — строгий режим"
+
 
 DEFAULT_CATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
     "Buzz": ("buzz",),

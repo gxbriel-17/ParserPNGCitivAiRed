@@ -3,6 +3,7 @@ from __future__ import annotations
 import sys
 import unittest
 import json
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -66,6 +67,14 @@ class PromptAndRatingFilterTests(unittest.TestCase):
         strict = self.downloader(require_meta=True)
         self.assertFalse(strict._item_matches_filters({"meta": None}))
 
+    def test_futanari_positive_nested_and_negative_prompts(self):
+        downloader = self.downloader()
+        self.assertFalse(downloader._item_matches_filters({"meta": {"prompt": "1girl, Futanari"}}))
+        self.assertFalse(downloader._item_matches_filters({"meta": {"meta": {"prompt": "futanari, portrait"}}}))
+        self.assertTrue(downloader._item_matches_filters(
+            {"meta": {"prompt": "1girl", "negativePrompt": "futanari"}}
+        ))
+
     def test_include_terms_use_whole_words_and_require_all_terms(self):
         downloader = self.downloader(include_words="girl, portrait")
         self.assertTrue(downloader._item_matches_filters({"meta": {"prompt": "1girl, portrait"}}))
@@ -83,9 +92,33 @@ class PromptAndRatingFilterTests(unittest.TestCase):
         invalid_policy = self.downloader(browsing_levels="invalid")
         self.assertFalse(invalid_policy._item_matches_filters({"browsingLevel": 1}))
 
-    def test_shared_extension_blacklist_matches_python_engine(self):
+    def test_shared_extension_blacklist_contains_requested_terms(self):
         blacklist_path = ENGINE_DIR / "prompt_blocklist.json"
-        self.assertEqual(json.loads(blacklist_path.read_text(encoding="utf-8")), list(engine.DEFAULT_PROMPT_BLOCKLIST))
+        terms = set(json.loads(blacklist_path.read_text(encoding="utf-8")))
+        self.assertTrue({"bara", "muscular male", "male focus", "1boy", "penis"} <= terms)
+
+    def test_custom_prompt_blacklist_replaces_defaults(self):
+        downloader = self.downloader()
+        downloader.prompt_blocklist = ("custom tag",)
+        self.assertFalse(downloader._item_matches_filters({"meta": {"prompt": "custom_tag"}}))
+        self.assertTrue(downloader._item_matches_filters({"meta": {"prompt": "bara"}}))
+
+    def test_strict_category_controls_active_terms(self):
+        from core.blocklist import BlocklistConfig, MALE_STRICT_CATEGORY
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            config = BlocklistConfig()
+            config.add_category("Мужчины").words.append("bara")
+            strict = config.add_category(MALE_STRICT_CATEGORY)
+            strict.words.append("muscular")
+            strict.enabled = False
+            config.save(path / "categories.json")
+            config.sync_flat_blocklist(path / "flat.json")
+            self.assertEqual(json.loads((path / "flat.json").read_text(encoding="utf-8")), ["bara"])
+            strict.enabled = True
+            config.save(path / "categories.json")
+            restored = BlocklistConfig.load(path / "categories.json")
+            self.assertEqual(restored.active_words(), ["bara", "muscular"])
 
 
 if __name__ == "__main__":

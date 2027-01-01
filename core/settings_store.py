@@ -15,7 +15,7 @@ _TEXT_KEYS = {
     "url", "output", "quality", "sort", "period", "base_models", "username", "tag_ids",
     "orientation", "gender", "include_words", "exclude_words",
 }
-_BOOL_KEYS = {"require_meta", "save_meta", "create_zip", "skip_buzz"}
+_BOOL_KEYS = {"require_meta", "save_meta", "create_zip", "skip_buzz", "skip_author_blacklist", "verify_existing_posts"}
 _LEVELS = {1, 2, 4, 8, 16}
 _ENUMS = {
     "quality": {"Оригинал (HD)", "Быстрее (SD)"},
@@ -23,6 +23,7 @@ _ENUMS = {
     "period": {"AllTime", "Year", "Month", "Week", "Day"},
     "orientation": {"Любая", "Портрет", "Альбом", "Квадрат"},
     "gender": {"Любой", "Только девушки", "Только парни"},
+    "version_distribution": {"combined", "balanced"},
 }
 
 

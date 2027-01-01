@@ -10,6 +10,8 @@ def build_downloader_args(job: JobSpec, *, folder_name: str, redownload: bool | 
         args = ["--mode", "4", "--model_version_id", job.version_id]
     else:
         args = ["--mode", "2", "--model_id", job.model_id]
+        if job.version_distribution == "balanced":
+            args.append("--balanced_versions")
     args += [
         "--quality", "2" if job.quality == "original" else "1",
         "--redownload", "1" if (job.redownload if redownload is None else redownload) else "2",
@@ -18,6 +20,7 @@ def build_downloader_args(job: JobSpec, *, folder_name: str, redownload: bool | 
         "--gallery_sort", job.sort, "--gallery_period", job.period,
         "--browsing_levels", ",".join(str(level) for level in job.filter_policy.browsing_levels),
         "--folder_name", folder_name,
+        "--source_model_id", job.model_id, "--source_url", job.source_url,
     ]
     if job.image_limit:
         args += ["--max_new_images", str(job.image_limit)]
@@ -45,6 +48,12 @@ def build_downloader_args(job: JobSpec, *, folder_name: str, redownload: bool | 
         args += ["--include_words", ",".join(job.filter_policy.include_words)]
     if job.filter_policy.exclude_words:
         args += ["--exclude_words", ",".join(job.filter_policy.exclude_words)]
+    if job.restart_scan:
+        args.append("--restart_scan")
+    if job.verify_existing_posts:
+        args.append("--verify_existing_posts")
     if job.filter_policy.skip_prompt_blacklist:
         args.append("--skip_prompt_blacklist")
+    if job.filter_policy.blocked_authors:
+        args += ["--blocked_authors", ",".join(job.filter_policy.blocked_authors)]
     return args

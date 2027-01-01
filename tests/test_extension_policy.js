@@ -10,7 +10,8 @@ const chrome = {
 };
 const context = { chrome, console, URL, AbortController, setTimeout, clearTimeout, fetch: async () => ({ ok: true, json: async () => [] }) };
 vm.createContext(context);
-const source = fs.readFileSync('background.js', 'utf8') + '\nglobalThis.testPromptFilterResult = promptFilterResult;';
+const source = fs.readFileSync('background.js', 'utf8') +
+  '\nglobalThis.testPromptFilterResult = promptFilterResult;\nglobalThis.testAuthorFilterResult = authorFilterResult;';
 vm.runInContext(source, context, { filename: 'background.js' });
 const terms = JSON.parse(fs.readFileSync('CivitAI_Image_grabber_upstream/prompt_blocklist.json', 'utf8'));
 const check = prompt => context.testPromptFilterResult(prompt, terms);
@@ -22,4 +23,13 @@ assert.equal(check('need_buzz, anime'), 'match');
 assert.equal(check('1girl\nNegative prompt: futanari'), 'no_match');
 assert.equal(check('male gaze, 1girl'), 'no_match');
 assert.equal(check(''), 'not_evaluable');
-console.log('Extension prompt policy checks passed.');
+
+const checkAuthor = (item, list) => context.testAuthorFilterResult(item, list);
+assert.equal(checkAuthor({ username: 'GoodArtist' }, ['badartist', '12345']), 'missing_author');
+assert.equal(checkAuthor({ username: 'GoodArtist', userId: 777 }, ['badartist', '12345']), 'no_match');
+assert.equal(checkAuthor({ userId: 777 }, ['badartist']), 'missing_author');
+assert.equal(checkAuthor({ username: 'BadArtist' }, ['badartist', '12345']), 'match');
+assert.equal(checkAuthor({ userId: 12345 }, ['badartist', '12345']), 'match');
+assert.equal(checkAuthor({ id: 99 }, ['badartist']), 'missing_author');
+assert.equal(checkAuthor({ id: 99 }, []), 'no_match');
+console.log('Extension prompt and author policy checks passed.');

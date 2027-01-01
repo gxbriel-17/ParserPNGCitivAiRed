@@ -7,6 +7,7 @@ const scanGenerations = new Map();
 const API_HOSTS = new Set(['civitai.com', 'www.civitai.com', 'civitai.red', 'www.civitai.red']);
 const KNOWN_RATING_LEVELS = new Set([1, 2, 4, 8, 16]);
 let promptBlacklistPromise;
+let authorBlacklistPromise;
 
 function scopeFor(target) { return `${target.modelId}:${target.modelVersionId || 'all'}`; }
 function stateKey(scope) { return `scan-state:${scope}`; }
@@ -41,7 +42,8 @@ async function storeImages(scope, images) {
         height: image.height,
         browsingLevel: image.browsingLevel,
         postId: image.postId,
-        username: image.username,
+        username: image.username ?? image.user?.username,
+        userId: image.userId ?? image.user?.id,
         prompt: typeof image.prompt === 'string' ? image.prompt : typeof image.meta?.prompt === 'string' ? image.meta.prompt : undefined,
       };
       const key = `${scope}:${image.id}`;
@@ -57,6 +59,7 @@ async function storeImages(scope, images) {
           browsingLevel: record.browsingLevel ?? existing.browsingLevel,
           postId: record.postId ?? existing.postId,
           username: record.username ?? existing.username,
+          userId: record.userId ?? existing.userId,
           prompt: record.prompt ?? existing.prompt,
           scope,
           key,
@@ -139,6 +142,40 @@ async function getPromptBlacklist() {
       });
   }
   return promptBlacklistPromise;
+}
+
+async function getAuthorBlacklist() {
+  if (!authorBlacklistPromise) {
+    authorBlacklistPromise = fetch(chrome.runtime.getURL('CivitAI_Image_grabber_upstream/author_blocklist.json'))
+      .then(response => {
+        if (!response.ok) return [];
+        return response.json();
+      })
+      .then(data => {
+        const list = Array.isArray(data) ? data : Array.isArray(data?.authors) ? data.authors : [];
+        return list.map(entry => String(entry).trim().toLowerCase()).filter(Boolean);
+      })
+      .catch(() => []);
+  }
+  return authorBlacklistPromise;
+}
+
+function authorFilterResult(item, blockedAuthors) {
+  if (!Array.isArray(blockedAuthors) || blockedAuthors.length === 0) return 'no_match';
+  const blocked = new Set(blockedAuthors.map(entry => String(entry).trim().toLowerCase()).filter(Boolean));
+  if (blocked.size === 0) return 'no_match';
+  const rawUser = item?.username ?? item?.user?.username;
+  const username = typeof rawUser === 'string' && rawUser.trim() ? rawUser.trim().toLowerCase() : null;
+  const rawId = item?.userId ?? item?.user?.id;
+  const userId = rawId !== null && rawId !== undefined && typeof rawId !== 'boolean' && /^\d+$/.test(String(rawId).trim())
+    ? String(rawId).trim()
+    : null;
+  if (!username && !userId) return 'missing_author';
+  if ((username && blocked.has(username)) || (userId && blocked.has(userId))) return 'match';
+  const needsId = [...blocked].some(entry => /^\d+$/.test(entry));
+  const needsUsername = [...blocked].some(entry => !/^\d+$/.test(entry));
+  if ((!userId && needsId) || (!username && needsUsername)) return 'missing_author';
+  return 'no_match';
 }
 
 function promptFilterResult(prompt, terms) {
@@ -235,13 +272,24 @@ async function runScan(scope) {
       const data = await response.json();
       if (!data || !Array.isArray(data.items) || !data.metadata || typeof data.metadata !== 'object' || Array.isArray(data.metadata) || !Object.hasOwn(data.metadata, 'nextPage')) throw new Error('Неожиданный формат страницы Civitai API; позиция сохранена.');
       const candidates = data.items.filter(item => item && item.type === 'image' && item.id && item.url);
-      const blocklist = await getPromptBlacklist();
+      const [blocklist, authorBlocklist] = await Promise.all([getPromptBlacklist(), getAuthorBlacklist()]);
       const items = [];
       let ratingUnknownCount = 0;
+      let authorMatchCount = 0;
+      let authorMissingCount = 0;
       let promptMatchCount = 0;
       let promptNotEvaluableCount = 0;
       let promptNoMatchCount = 0;
       for (const item of candidates) {
+        const authorResult = authorFilterResult(item, authorBlocklist);
+        if (authorResult === 'match') {
+          authorMatchCount++;
+          continue;
+        }
+        if (authorResult === 'missing_author') {
+          authorMissingCount++;
+          continue;
+        }
         if (!KNOWN_RATING_LEVELS.has(item.browsingLevel)) {
           ratingUnknownCount++;
           continue;
@@ -273,6 +321,8 @@ async function runScan(scope) {
         count,
         apiItemsCount: (state.apiItemsCount || 0) + candidates.length,
         ratingUnknownCount: (state.ratingUnknownCount || 0) + ratingUnknownCount,
+        authorMatchCount: (state.authorMatchCount || 0) + authorMatchCount,
+        authorMissingCount: (state.authorMissingCount || 0) + authorMissingCount,
         promptMatchCount: (state.promptMatchCount || 0) + promptMatchCount,
         promptNotEvaluableCount: (state.promptNotEvaluableCount || 0) + promptNotEvaluableCount,
         promptNoMatchCount: (state.promptNoMatchCount || 0) + promptNoMatchCount,
@@ -486,16 +536,27 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       if (!Array.isArray(message.items) || message.items.length === 0 || message.items.length > 10000) throw new Error('Список загрузки пуст или превышает предел 10 000 файлов.');
       const candidates = message.items.map(item => {
         if (!item || !/^\d+$/.test(String(item.id)) || typeof item.url !== 'string' || item.url.length > 4096 || !validCdnUrl(item.url) || typeof item.filename !== 'string' || !/^CivitaiGallery\/model-\d+(?:-v\d+)?\/\d{6,}_image-\d+\.(?:png|jpe?g|webp|avif|gif|img)$/i.test(item.filename)) throw new Error('В manifest загрузки есть некорректная запись.');
-        return { id: String(item.id), url: item.url, filename: item.filename, browsingLevel: item.browsingLevel, prompt: item.prompt };
+        return { id: String(item.id), url: item.url, filename: item.filename, browsingLevel: item.browsingLevel, prompt: item.prompt, username: item.username, userId: item.userId };
       });
       if (JSON.stringify(candidates).length > 4_000_000) throw new Error('Очередь слишком велика для безопасного хранения браузером. Разделите загрузку на меньшие части.');
-      const blocklist = await getPromptBlacklist();
+      const [blocklist, authorBlocklist] = await Promise.all([getPromptBlacklist(), getAuthorBlacklist()]);
       const items = [];
       let excludedUnknownRating = 0;
+      let excludedAuthor = 0;
+      let excludedMissingAuthor = 0;
       let excludedPrompt = 0;
       let promptNotEvaluable = 0;
       let promptNoMatch = 0;
       for (const item of candidates) {
+        const authorResult = authorFilterResult(item, authorBlocklist);
+        if (authorResult === 'match') {
+          excludedAuthor++;
+          continue;
+        }
+        if (authorResult === 'missing_author') {
+          excludedMissingAuthor++;
+          continue;
+        }
         if (!KNOWN_RATING_LEVELS.has(item.browsingLevel)) {
           excludedUnknownRating++;
           continue;
@@ -509,14 +570,14 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         else promptNoMatch++;
         items.push({ id: item.id, url: item.url, filename: item.filename });
       }
-      if (items.length === 0) throw new Error(`После фильтрации не осталось файлов. Неизвестный рейтинг: ${excludedUnknownRating}, prompt blacklist: ${excludedPrompt}.`);
+      if (items.length === 0) throw new Error(`После фильтрации не осталось файлов. Автор: ${excludedAuthor}, без автора: ${excludedMissingAuthor}, неизвестный рейтинг: ${excludedUnknownRating}, prompt blacklist: ${excludedPrompt}.`);
       const key = downloadStateKey(scope);
       const current = (await chrome.storage.local.get(key))[key];
       if (current && (['queued', 'running'].includes(current.status) || (current.status === 'submitted' && current.downloadIds?.length))) throw new Error('Для этой модели уже есть активная очередь загрузки.');
       downloadGenerations.set(scope, (downloadGenerations.get(scope) || 0) + 1);
       const state = {
         target, items, total: items.length, requested: candidates.length,
-        excludedUnknownRating, excludedPrompt, promptNotEvaluable, promptNoMatch,
+        excludedUnknownRating, excludedAuthor, excludedMissingAuthor, excludedPrompt, promptNotEvaluable, promptNoMatch,
         nextIndex: 0, started: 0, completed: 0, failed: 0, downloadIds: [],
         status: 'queued', lastError: null, updatedAt: Date.now(),
       };

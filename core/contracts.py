@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Tuple
 
+from .author_blocklist import normalize_author_entry
 from .civitai_url import parse_civitai_model_url
 
 SCHEMA_VERSION = "2.0"
@@ -18,6 +19,7 @@ ALLOWED_GENDERS = frozenset({"any", "female_only", "male_only"})
 ALLOWED_QUALITIES = frozenset({"original", "sd"})
 ALLOWED_SORTS = frozenset({"Most Reactions", "Most Comments", "Most Collected", "Newest", "Oldest", "Random"})
 ALLOWED_PERIODS = frozenset({"AllTime", "Year", "Month", "Week", "Day"})
+ALLOWED_VERSION_DISTRIBUTIONS = frozenset({"combined", "balanced"})
 
 
 def _normalize_terms(values: Tuple[str, ...]) -> Tuple[str, ...]:
@@ -43,6 +45,7 @@ class FilterPolicy:
     exclude_words: Tuple[str, ...] = ()
     gender: str = "any"
     skip_prompt_blacklist: bool = True
+    blocked_authors: Tuple[str, ...] = ()
     allow_unknown_rating: bool = False
 
     def __post_init__(self) -> None:
@@ -68,6 +71,12 @@ class FilterPolicy:
         object.__setattr__(self, "gender", gender)
         object.__setattr__(self, "include_words", _normalize_terms(self.include_words))
         object.__setattr__(self, "exclude_words", _normalize_terms(self.exclude_words))
+        if isinstance(self.blocked_authors, (str, bytes)):
+            raise ValueError("blocked_authors must be a sequence, not a string")
+        normalized_authors = {
+            norm for value in self.blocked_authors if (norm := normalize_author_entry(str(value)))
+        }
+        object.__setattr__(self, "blocked_authors", tuple(sorted(normalized_authors)))
         if not isinstance(self.require_meta, bool) or not isinstance(self.skip_prompt_blacklist, bool):
             raise ValueError("filter flags must be booleans")
         if self.allow_unknown_rating:
@@ -92,10 +101,13 @@ class JobSpec:
     base_models: Tuple[str, ...] = ()
     sort: str = "Most Collected"
     period: str = "AllTime"
+    version_distribution: str = "combined"
     quality: str = "original"
     image_limit: int = 5000
     workers: int = 5
     redownload: bool = False
+    restart_scan: bool = False
+    verify_existing_posts: bool = False
     save_meta: bool = False
     create_zip: bool = False
     filter_policy: FilterPolicy = field(default_factory=FilterPolicy)
@@ -133,7 +145,9 @@ class JobSpec:
         object.__setattr__(self, "quality", quality)
         if self.sort not in ALLOWED_SORTS or self.period not in ALLOWED_PERIODS:
             raise ValueError("sort or period is not supported")
-        for name in ("redownload", "save_meta", "create_zip"):
+        if self.version_distribution not in ALLOWED_VERSION_DISTRIBUTIONS:
+            raise ValueError(f"unsupported version_distribution: {self.version_distribution!r}")
+        for name in ("redownload", "restart_scan", "verify_existing_posts", "save_meta", "create_zip"):
             if not isinstance(getattr(self, name), bool):
                 raise ValueError(f"{name} must be a boolean")
         if not str(self.output_dir).strip():
@@ -174,6 +188,8 @@ class JobSpec:
             "image_limit": self.image_limit,
             "workers": self.workers,
             "redownload": self.redownload,
+            "restart_scan": self.restart_scan,
+            "verify_existing_posts": self.verify_existing_posts,
             "save_meta": self.save_meta,
             "create_zip": self.create_zip,
             "filter_policy": self.filter_policy.to_canonical_dict(),

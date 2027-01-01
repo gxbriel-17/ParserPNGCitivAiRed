@@ -6,9 +6,12 @@ venv/
 .deps-ready
 *.sqlite
 *.db
+.gallery-recovery.sqlite3*
 civit_image_downloader_log_*.txt
 civitai_gui_settings.json
 downloads/
+downloads_rebuild/
+/target/
 .serena/
 .env
 *.log

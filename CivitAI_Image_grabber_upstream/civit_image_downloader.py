@@ -5,6 +5,7 @@ import sys
 import asyncio
 import aiofiles
 import json
+import hashlib
 import time
 from tqdm import tqdm
 import shutil
@@ -19,13 +20,17 @@ import unicodedata
 from asyncio import Lock, Semaphore
 import argparse
 from email.utils import parsedate_to_datetime
-from urllib.parse import quote, urlencode, urlparse
-from typing import Optional, Tuple, List, Dict, Any, AsyncGenerator
+from urllib.parse import quote, urlencode, urlparse, parse_qsl, urlunparse
+from typing import Optional, Tuple, List, Dict, Any, AsyncGenerator, Union
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 from core.validator import validate_image_file, validate_video_file
+from core.api_rate_limiter import ApiRateLimiter, ApiRateLimitPaused
+from core.author_blocklist import AuthorBlocklist, parse_author_entries
+from core.gallery_recovery import GalleryRecoveryStore
+from core.model_info import write_model_info
 
 # Color Code
 RED = "\033[91m"
@@ -157,10 +162,17 @@ CURRENT_API_RETRY_COUNT: int = DEFAULT_API_RETRIES
 # =======================
 # Configure logging globally for the script
 script_dir: str = os.path.dirname(os.path.abspath(__file__))
-log_file_path: str = os.path.join(script_dir, LOG_FILENAME_TEMPLATE.format(version=SCRIPT_VERSION))
+log_file_path: str = os.environ.get("CIVITAI_LOG_FILE") or os.path.join(
+    script_dir, LOG_FILENAME_TEMPLATE.format(version=SCRIPT_VERSION))
 logger: logging.Logger = logging.getLogger('CivitaiDownloader')
 logger.setLevel(logging.INFO)
 if not logger.handlers:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
     # File Handler
     file_handler = logging.FileHandler(log_file_path, encoding='utf-8')
     file_handler.setLevel(logging.INFO)
@@ -257,7 +269,8 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, help="HTTP request timeout (seconds).")
     parser.add_argument("--quality", type=int, choices=[1, 2], help="Image quality: 1=SD, 2=HD.")
     parser.add_argument("--redownload", type=int, choices=[1, 2], default=2, help="Allow re-downloading tracked images: 1=Yes, 2=No.")
-    parser.add_argument("--mode", type=int, choices=[1, 2, 3, 4], required=not sys.stdin.isatty(), help="Download mode (required if not interactive).")
+    parser.add_argument("--restart_scan", action="store_true", help="Scan from the first gallery page while keeping downloaded files.")
+    parser.add_argument("--mode", type=int, choices=[1, 2, 3, 4], help="Download mode (required if not interactive).")
     parser.add_argument("--tags", help="Tag(s) for Mode 3 (comma-separated).")
     parser.add_argument("--disable_prompt_check", choices=['y', 'n'], default='n', help="Disable prompt check in Mode 1 (with filter_tags), Mode 3, and Mode 4 (y/n).")
     parser.add_argument("--username", help="Username(s) for Mode 1 (comma-separated).")
@@ -279,8 +292,12 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--include_words", help="Comma-separated words that must appear in prompt.")
     parser.add_argument("--exclude_words", help="Comma-separated words to exclude from prompt.")
     parser.add_argument("--skip_prompt_blacklist", action="store_true", help="Skip prompts containing common unwanted tags such as buzz, futanari, or trap.")
+    parser.add_argument("--prompt_blocklist_file", help="JSON array of active prompt blacklist terms.")
+    parser.add_argument("--blocked_authors", help="Comma/whitespace-separated blocked author usernames, profile URLs, or numeric IDs.")
     parser.add_argument("--gender_filter", choices=["any", "female_only", "male_only"], default="any", help="Filter by gender keywords in positive prompt.")
     parser.add_argument("--folder_name", help="Optional custom subfolder name instead of model_<id> or modelVersion_<id>.")
+    parser.add_argument("--source_model_id", help="Parent model ID for source information.")
+    parser.add_argument("--source_url", help="Original model or version URL for source information.")
     parser.add_argument("--filter_tags", help="Filter by tag(s) in Mode 1 and Mode 4 (comma-separated). Only downloads images matching these tags.")
     parser.add_argument("--output_dir", default=DEFAULT_OUTPUT_DIR, help="Base directory for downloads.")
     parser.add_argument("--semaphore_limit", type=int, default=DEFAULT_SEMAPHORE_LIMIT, help="Max concurrent downloads/API calls.")
@@ -289,12 +306,26 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--retries", type=int, default=DEFAULT_RETRIES, help="Number of retries for failures.")
     parser.add_argument("--max_images", type=int, default=None, help="Maximum number of images to download (default: unlimited).")
     parser.add_argument("--max_new_images", type=int, default=None, help="Maximum number of newly downloaded images, excluding already tracked images.")
+    parser.add_argument("--balanced_versions", action="store_true", help="Distribute new downloads across model versions.")
+    parser.add_argument("--separate_carousel_quota", action="store_true",
+                        help="Count carousel completion frames separately from the new-image quota.")
+    parser.add_argument("--verify_existing_posts", action="store_true", help="Check previously downloaded posts for missing frames.")
+    parser.add_argument("--repair_downloads", action="store_true", help="Repair indexed posts under output_dir without scanning model galleries.")
     parser.add_argument("--gui_progress", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--max_per_model", type=int, default=None, help="Maximum images per model during tag searches (default: unlimited).")
     parser.add_argument("--no_videos", action='store_true', help="Skip video files, download images only.")
     parser.add_argument("--videos_only", action='store_true', help="Skip images, download video files only.")
     parser.add_argument("--deep_scan", action='store_true', help="Enable deep scan for users exceeding the 50K API pagination cap. Uses bi-directional pagination and per-model-version queries to retrieve all images.")
     args = parser.parse_args()
+    if args.repair_downloads:
+        args.mode = 2
+        args.model_id = "0"
+        args.verify_existing_posts = True
+        args.redownload = 2
+        args.max_new_images = None
+        args.max_images = None
+    elif args.mode is None and not sys.stdin.isatty():
+        parser.error("--mode is required unless --repair_downloads is used.")
     if args.no_videos and args.videos_only:
         parser.error("--no_videos and --videos_only cannot be used together.")
     return args
@@ -361,6 +392,13 @@ class CivitaiDownloader:
         """Initializes the downloader with configuration and database connection."""
         self.args = args
         self.logger = logging.getLogger('CivitaiDownloader')
+        self.prompt_blocklist = DEFAULT_PROMPT_BLOCKLIST
+        if getattr(args, "prompt_blocklist_file", None):
+            with open(args.prompt_blocklist_file, encoding="utf-8") as stream:
+                terms = json.load(stream)
+            if not isinstance(terms, list) or not all(isinstance(term, str) for term in terms):
+                raise ValueError("Prompt blocklist must be a JSON array of strings.")
+            self.prompt_blocklist = tuple(term.strip() for term in terms if term.strip())
         self._interactive_mode_flag = self.args.mode is None
 
         # --- Configuration ---
@@ -379,7 +417,7 @@ class CivitaiDownloader:
 
         # --- Database Setup ---
         self.script_dir: str = os.path.dirname(os.path.abspath(__file__))
-        self.db_path: str = os.path.join(self.script_dir, DATABASE_FILENAME)
+        self.db_path: str = os.environ.get("CIVITAI_TRACKING_DATABASE") or os.path.join(self.script_dir, DATABASE_FILENAME)
         self.db_conn: Optional[sqlite3.Connection] = None
         self._init_db() 
 
@@ -387,9 +425,14 @@ class CivitaiDownloader:
         self.base_url: str = BASE_API_URL
         self.headers: Dict[str, str] = DEFAULT_HEADERS
         self.semaphore: Semaphore = Semaphore(self.semaphore_limit)
-        self._api_rate_lock: Lock = Lock()
-        self._last_api_request_ts: float = 0.0
-        self._api_min_interval: float = 0.6
+        # Repair is dominated by metadata pagination. Keep one shared API
+        # request in flight and retain the limiter's 429 backoff/recovery.
+        self.api_limiter = ApiRateLimiter(interval=0.4) if getattr(args, "repair_downloads", False) else ApiRateLimiter()
+        self._completed_carousel_posts: set[str] = set()
+        self._gallery_failed_image_ids: set[str] = set()
+        self.author_blocklist = AuthorBlocklist(
+            parse_author_entries(getattr(self.args, "blocked_authors", None) or "")
+        )
         self._client: Optional[httpx.AsyncClient] = None
 
         # --- State and Tracking ---
@@ -408,6 +451,7 @@ class CivitaiDownloader:
         self.max_new_images: Optional[int] = args.max_new_images
         self.max_per_model: Optional[int] = args.max_per_model
         self.new_images_downloaded_count: int = 0
+        self.primary_images_downloaded_count = 0
         self.images_downloaded_count: int = 0
         self.per_model_counts: Dict[int, int] = {}  # {model_version_id: count}
         self.failed_search_requests: List[str] = []
@@ -689,8 +733,26 @@ class CivitaiDownloader:
         chance that transient 50x/DNS failures stop long username runs early.
         """
         query_params = {"limit": IMAGE_API_LIMIT}
-        query_params.update({key: value for key, value in params.items() if value is not None})
+        query_params.update({key: str(value).lower() if isinstance(value, bool) else value
+                             for key, value in params.items() if value is not None})
         return f"{self.base_url}?{urlencode(query_params)}"
+
+    def _next_gallery_page(self, current_url, metadata):
+        """Accept either pagination form returned by the public API."""
+        if not isinstance(metadata, dict):
+            raise ValueError("Invalid API pagination metadata")
+        next_page = metadata.get("nextPage")
+        if not next_page and metadata.get("nextCursor") is not None:
+            parsed = urlparse(current_url)
+            query = [(k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=True) if k != "cursor"]
+            query.append(("cursor", str(metadata["nextCursor"])))
+            next_page = urlunparse(parsed._replace(query=urlencode(query)))
+        if next_page:
+            validated = self._validate_next_page(next_page)
+            if not validated:
+                raise ValueError("API returned an invalid nextPage")
+            return validated
+        return None
 
     def _gallery_browsing_level(self) -> Optional[int]:
         """Combine selected Civitai level flags into the API browsingLevel bitmask."""
@@ -735,6 +797,34 @@ class CivitaiDownloader:
         except sqlite3.Error as e:
             self.logger.error(f"DB error checking if image {image_key} downloaded: {e}", exc_info=True)
             return False # Assume not downloaded on error
+
+    async def _tracked_gallery_ids(self, items, quality, context):
+        """Batch lookup with the same on-disk verification as the single-item check."""
+        if not self.db_conn:
+            return None
+        keys = {}
+        for item in items:
+            if item.get("id"):
+                image_id = str(item["id"])
+                key = f"{context}_{image_id}_{quality}" if context else f"{image_id}_{quality}"
+                keys[key] = image_id
+        found = set()
+        key_list = list(keys)
+        try:
+            async with self.tracking_lock:
+                for start in range(0, len(key_list), 400):
+                    batch = key_list[start:start + 400]
+                    placeholders = ",".join("?" for _ in batch)
+                    rows = self.db_conn.execute(
+                        f"SELECT image_key, path FROM tracked_images WHERE image_key IN ({placeholders})", batch
+                    ).fetchall()
+                    for key, path in rows:
+                        if path and os.path.isfile(path):
+                            found.add(keys[key])
+            return found
+        except sqlite3.Error:
+            self.logger.exception("Batch tracking lookup failed; falling back to individual checks.")
+            return None
 
     def _item_rating(self, item: Dict[str, Any]) -> Tuple[int, str]:
         raw_level = item.get("browsingLevel", item.get("nsfwLevel"))
@@ -801,19 +891,33 @@ class CivitaiDownloader:
             if post_id is not None:
                 posts.setdefault(str(post_id), []).append(item)
 
+        staging_dir = os.path.join(target_dir, ".incoming")
+        sources = {}
+        for image_id in unique_items:
+            source = self._find_existing_image_path(image_id, staging_dir)
+            if not source:
+                source = self._find_existing_image_path(image_id, target_dir)
+            if source:
+                sources[image_id] = source
+        # Only files actually present determine grouping and the group's
+        # rating. Rejected or failed frames must not create a carousel folder
+        # or raise its rating.
+        posts = {post_id: [item for item in items if str(item["id"]) in sources]
+                 for post_id, items in posts.items()}
+        posts = {post_id: items for post_id, items in posts.items() if items}
         carousel_post_ids = {post_id for post_id, items in posts.items() if len(items) > 1}
         post_ratings = {
             post_id: max((self._item_rating(item)[0] for item in items), default=0)
             for post_id, items in posts.items()
         }
         rating_labels = {1: "PG", 2: "PG-13", 4: "R", 8: "X", 16: "XXX"}
-        staging_dir = os.path.join(target_dir, ".incoming")
         moved = 0
-        for image_id, item in unique_items.items():
+        stage_started = time.monotonic()
+        self._report_stage_progress("organize", 0, len(unique_items), stage_started, force=True)
+        for index, (image_id, item) in enumerate(unique_items.items()):
+            self._report_stage_progress("organize", index, len(unique_items), stage_started)
             # Prefer this run's completed download over an older organized copy.
-            source = self._find_existing_image_path(image_id, staging_dir)
-            if not source:
-                source = self._find_existing_image_path(image_id, target_dir)
+            source = sources.get(image_id)
             if not source:
                 continue
             try:
@@ -871,10 +975,29 @@ class CivitaiDownloader:
                 url=item.get("url"),
                 context=context,
             )
+        self._report_stage_progress("organize", len(unique_items), len(unique_items), stage_started, force=True)
         self.logger.info(
             f"Gallery organization complete: {moved} files moved; "
             f"{len(carousel_post_ids)} multi-image posts grouped by highest included rating."
         )
+
+    def _report_stage_progress(self, stage: str, done: int, total: int, started: float, *, force: bool = False) -> None:
+        """Send bounded-rate progress events without changing CLI output."""
+        if not getattr(self.args, "gui_progress", False):
+            return
+        now = time.monotonic()
+        stage_key = (stage, started)
+        if getattr(self, "_stage_rate_key", None) != stage_key:
+            self._stage_rate_key = stage_key
+            self._stage_rate_start_count = self.new_images_downloaded_count
+        last = getattr(self, "_last_stage_event", None)
+        if not force and last and last[0] == stage and now - last[1] < 1:
+            return
+        self._last_stage_event = (stage, now)
+        elapsed = max(0, now - started)
+        rate = (self.new_images_downloaded_count - self._stage_rate_start_count) / elapsed if elapsed else 0
+        _emit_gui_event("stage-progress", stage=stage, done=done, total=total,
+                        elapsed=elapsed, downloaded=self.new_images_downloaded_count, files_per_second=rate)
 
     async def _complete_known_gallery_carousels(
         self,
@@ -885,6 +1008,7 @@ class CivitaiDownloader:
     ) -> int:
         """Fetch missing frames for confirmed carousels after a gallery limit is reached."""
         selected_post_ids = mode_specific_info.setdefault("selected_carousel_post_ids", set())
+        started_post_ids = mode_specific_info.get("started_carousel_post_ids", set())
         post_image_ids: Dict[str, set[str]] = {}
         for item in gallery_items:
             post_id = item.get("postId")
@@ -894,43 +1018,188 @@ class CivitaiDownloader:
 
         known_carousels = sorted(
             post_id for post_id, image_ids in post_image_ids.items()
-            if len(image_ids) > 1 and post_id in selected_post_ids
+            if post_id in selected_post_ids and (len(image_ids) > 1 or post_id in started_post_ids)
         )
         if not known_carousels:
             return 0
 
-        self.logger.info(
-            f"Soft limit reached: checking {len(known_carousels)} already identified "
-            "multi-image posts for frames on later Gallery pages."
-        )
+        self.logger.info("Checking %s selected posts for remaining carousel frames.", len(known_carousels))
+        stage_started = time.monotonic()
+        report_progress = not mode_specific_info.get("_local_audit")
+        if report_progress:
+            self._report_stage_progress("carousels", 0, len(known_carousels), stage_started, force=True)
         extra_api_items = 0
-        for post_id in known_carousels:
-            params: Dict[str, Any] = {"postId": post_id, "withMeta": True}
+        completed_posts = mode_specific_info.setdefault("completed_carousel_posts", set())
+        store = mode_specific_info.get("_recovery_store")
+        if not store:
+            completed_posts.update(self._completed_carousel_posts)
+        scope = mode_specific_info.get("_cache_scope")
+        cursors = mode_specific_info.setdefault("post_cursors", {})
+        invalid_posts = set()
+        audit_known_ids = {}
+        if mode_specific_info.get("_local_audit"):
+            mode_specific_info.setdefault("_gallery_ids", {str(item["id"]) for item in gallery_items if item.get("id")})
+            for item in gallery_items:
+                if item.get("postId") is not None and item.get("id"):
+                    audit_known_ids.setdefault(str(item["postId"]), set()).add(str(item["id"]))
+        # The postId endpoint has the same parameters in gallery completion
+        # and local audits. Reuse its validated response across those scopes.
+        post_scope = "complete-post-v1:" + hashlib.sha256(json.dumps([
+            self._gallery_browsing_level(), getattr(self.args, "gallery_nsfw", "Account"),
+            os.environ.get("CIVITAI_API_KEY", ""),
+        ]).encode()).hexdigest()
+
+        async def load_post(post_id):
+            if store and scope and (mode_specific_info.get("_local_audit") or not getattr(self.args, "restart_scan", False)) and self.allow_redownload != 1:
+                cached = store.post(post_scope, post_id)
+                if cached is None:
+                    cached = store.post(scope, post_id)
+                    if cached and all(str(item.get("postId")) == post_id and item.get("id") for item in cached):
+                        store.remember_post(post_scope, post_id, cached)
+                if cached and all(str(item.get("postId")) == post_id and item.get("id") for item in cached):
+                    return cached
+            params: Dict[str, Any] = {"postId": post_id, "withMeta": "true"}
             browsing_level = self._gallery_browsing_level()
             if browsing_level is not None:
                 params["browsingLevel"] = browsing_level
             elif self.args.gallery_nsfw != "Account":
                 params["nsfw"] = self.args.gallery_nsfw
 
-            page = await self._fetch_api_page(self._image_api_url(**params))
-            if not page:
-                self.logger.warning(f"Could not inspect Gallery carousel post {post_id}; keeping downloaded frames.")
-                continue
-            post_items = [
-                item for item in page.get("items", [])
-                if item.get("type") != "video"
-                and (item.get("postId") is None or str(item.get("postId")) == post_id)
-            ]
-            if not post_items:
-                continue
-            extra_api_items += len(post_items)
-            self.logger.info(f"Carousel post {post_id}: found {len(post_items)} eligible Gallery frames.")
-            await self._process_api_items(
-                post_items,
-                staging_dir,
-                mode_specific_info=mode_specific_info,
-                parent_result_key=context,
-            )
+            # Replay the post from its first page after interruption. Its full
+            # metadata is cached only once every page has been retrieved.
+            first_url = self._image_api_url(**params)
+            url = first_url
+            seen_pages = set()
+            result = []
+            valid = True
+            while url:
+                cursors[post_id] = first_url
+                if url in seen_pages:
+                    raise RuntimeError(f"Carousel cursor loop: {post_id}")
+                seen_pages.add(url)
+                try:
+                    page = await self._fetch_api_page(url)
+                except ApiRateLimitPaused as error:
+                    self._save_api_pause(mode_specific_info, error)
+                    raise
+                if page is None:
+                    raise RuntimeError(f"Could not inspect carousel post {post_id}; download incomplete.")
+                post_items = []
+                invalid_post_items = 0
+                for item in page.get("items", []):
+                    if item.get("type") == "video":
+                        continue
+                    item_post_id = item.get("postId")
+                    if item_post_id is not None and str(item_post_id) == post_id:
+                        post_items.append(item)
+                    else:
+                        invalid_post_items += 1
+                if invalid_post_items:
+                    valid = False
+                    self.skipped_reasons_summary["Invalid carousel postId"] = (
+                        self.skipped_reasons_summary.get("Invalid carousel postId", 0) + invalid_post_items
+                    )
+                    self.logger.warning(
+                        f"Skipped {invalid_post_items} item(s) with missing or mismatched postId while fetching carousel {post_id}."
+                    )
+                result.extend(post_items)
+                url = self._next_gallery_page(url, page.get("metadata", {}))
+            if store and scope and valid and result:
+                store.remember_post(post_scope, post_id, result)
+            if not valid or not result:
+                invalid_posts.add(post_id)
+            return result
+
+        mode_specific_info.setdefault("_gallery_ids", {str(item["id"]) for item in gallery_items if item.get("id")})
+        pending = [post_id for post_id in known_carousels if post_id not in completed_posts]
+        # Metadata is fetched by one producer. Several posts can have active
+        # downloads at once; the existing CDN semaphore still limits transfers.
+        worker_count = max(1, min(32, getattr(self, "semaphore_limit", 5)))
+        queue = asyncio.Queue(maxsize=worker_count * 2)
+        completed_this_run = 0
+        processed_count = len(set(known_carousels) & completed_posts)
+        self._carousel_progress_state = (
+            {"done": processed_count, "total": len(known_carousels), "started": stage_started} if pending and report_progress else None
+        )
+
+        async def produce():
+            nonlocal extra_api_items
+            max_new = getattr(self, "max_new_images", 0)
+            max_tot = getattr(self, "max_images", 0)
+            for post_id in pending:
+                if mode_specific_info.get("_local_audit"):
+                    if max_new and self._quota_count() >= max_new:
+                        break
+                    if max_tot and self.images_downloaded_count >= max_tot:
+                        break
+                post_items = await load_post(post_id)
+                extra_api_items += len(post_items)
+                await queue.put((post_id, post_items))
+            for _ in range(worker_count):
+                await queue.put(None)
+
+        async def consume():
+            nonlocal completed_this_run, processed_count
+            max_new = getattr(self, "max_new_images", 0)
+            max_tot = getattr(self, "max_images", 0)
+            while True:
+                entry = await queue.get()
+                if entry is None:
+                    return
+                post_id, post_items = entry
+                if mode_specific_info.get("_local_audit"):
+                    if ((max_new and self._quota_count() >= max_new)
+                            or (max_tot and self.images_downloaded_count >= max_tot)):
+                        continue
+                # Download failures are recorded per image. A failed post
+                # remains retryable even if another worker finishes first.
+                already_organized = False
+                if mode_specific_info.get("_local_audit") and self.allow_redownload != 1 and post_id not in invalid_posts:
+                    root = mode_specific_info.get("disk_scan_root")
+                    known_ids = audit_known_ids.get(post_id, set())
+                    if root and post_items and all(
+                        item.get("id") and str(item["id"]) in known_ids
+                        and (path := self._find_existing_image_path(str(item["id"]), root))
+                        and os.path.isfile(path) for item in post_items
+                    ):
+                        already_organized = True
+                if not already_organized:
+                    await self._process_api_items(post_items, staging_dir,
+                        dict(mode_specific_info, _carousel_completion=True), context)
+                failed_ids = getattr(self, "_gallery_failed_image_ids", set())
+                if post_id in invalid_posts or any(str(item.get("id")) in failed_ids for item in post_items):
+                    mode_specific_info["_incomplete_carousel_post"] = post_id
+                    mode_specific_info.setdefault("_incomplete_carousel_posts", set()).add(post_id)
+                if post_id not in invalid_posts and not any(str(item.get("id")) in failed_ids for item in post_items):
+                    completed_posts.add(post_id)
+                    self._completed_carousel_posts.add(post_id)
+                    cursors.pop(post_id, None)
+                completed_this_run += 1
+                processed_count += 1
+                if self._carousel_progress_state:
+                    self._carousel_progress_state["done"] = processed_count
+                if report_progress:
+                    self._report_stage_progress("carousels", processed_count, len(known_carousels), stage_started)
+                if store and completed_this_run % 50 == 0:
+                    self._save_gallery_checkpoint(mode_specific_info)
+
+        if pending:
+            tasks = [asyncio.create_task(produce())]
+            tasks.extend(asyncio.create_task(consume()) for _ in range(worker_count))
+            try:
+                await asyncio.gather(*tasks)
+            finally:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                self._carousel_progress_state = None
+            if store:
+                self._save_gallery_checkpoint(mode_specific_info)
+        if report_progress:
+            self._report_stage_progress("carousels", processed_count, len(known_carousels), stage_started, force=True)
+        self.logger.info("Carousel check finished: %s posts, %s image metadata records inspected.",
+                         processed_count, extra_api_items)
         return extra_api_items
 
     async def _move_legacy_model_previews(self, target_dir: str) -> None:
@@ -1329,21 +1598,9 @@ class CivitaiDownloader:
     )
     async def _fetch_api_page(self, url: str) -> Optional[Dict[str, Any]]:
         """Fetches a single page from the Civitai images API, with retries."""
-        if url in self.visited_api_urls: return None
         client = await self._get_client(); self.logger.debug(f"Fetching API page: {url}")
         try:
-            async with self._api_rate_lock:
-                loop = asyncio.get_running_loop()
-                now = loop.time()
-                wait_for = self._api_min_interval - (now - self._last_api_request_ts)
-                if wait_for > 0:
-                    await asyncio.sleep(wait_for)
-                self._last_api_request_ts = loop.time()
-            async with self.semaphore: response = await client.get(url, headers=_optional_api_headers())
-
-            if response.status_code == 429:
-                self._api_min_interval = min(self._api_min_interval * 1.5, 3.0)
-                self.logger.info(f"API rate limit hit (429); adjusted API interval to {self._api_min_interval:.2f}s")
+            response = await self.api_limiter.get(client, url, headers=_optional_api_headers())
 
             # Handle non-retryable client errors (4xx)
             if 400 <= response.status_code < 500 and response.status_code not in RETRYABLE_STATUS_CODES:
@@ -1393,6 +1650,8 @@ class CivitaiDownloader:
             except json.JSONDecodeError as e: self.logger.error(f"JSON Decode Error {url} (Status {response.status_code}): {e}"); self.failed_urls.append(url); return None
 
         # --- Exception Handling (Final/Non-Retryable) ---
+        except ApiRateLimitPaused:
+            raise
         except RetryError as e:
             self.logger.error(f"API fetch failed after retries {url}: {e}")
             self.failed_urls.append(url)
@@ -1429,8 +1688,7 @@ class CivitaiDownloader:
         url = f"{MODELS_API_URL}/{quote(str(model_id), safe='')}"
         client = await self._get_client()
         try:
-            async with self.semaphore:
-                response = await client.get(url, headers=_optional_api_headers())
+            response = await self.api_limiter.get(client, url, headers=_optional_api_headers())
             if 400 <= response.status_code < 500 and response.status_code not in RETRYABLE_STATUS_CODES:
                 if response.status_code == 404:
                     self.logger.warning(f"Model not found: {model_id}")
@@ -1439,6 +1697,8 @@ class CivitaiDownloader:
                 return None
             response.raise_for_status()
             return response.json()
+        except ApiRateLimitPaused:
+            raise
         except json.JSONDecodeError as e:
             self.logger.error(f"JSON Decode Error model details {url}: {e}")
             return None
@@ -1453,9 +1713,43 @@ class CivitaiDownloader:
             self.logger.error(f"Network error model details {url}: {e}")
             return None
 
+    async def _source_model_details(self, model_id):
+        cache = self.__dict__.setdefault("_source_details_cache", {})
+        if model_id not in cache:
+            data = await self._fetch_model_details(model_id)
+            if data and not data.get("error"):
+                cache[model_id] = data
+            return data
+        return cache[model_id]
+
+    async def _save_source_info(self, target_dir, identifier, kind):
+        model_id = str(identifier) if kind == "model" else getattr(self.args, "source_model_id", None)
+        version_id = str(identifier) if kind == "modelVersion" else None
+        if not model_id and version_id:
+            client = await self._get_client()
+            response = await self.api_limiter.get(
+                client, f"https://civitai.com/api/v1/model-versions/{version_id}", headers=_optional_api_headers())
+            if response.status_code == 200:
+                model_id = response.json().get("modelId")
+        if not model_id or not str(model_id).isdigit():
+            self.logger.warning("Could not resolve parent model for source information: %s", identifier)
+            return
+        model_id = str(model_id)
+        data = await self._source_model_details(model_id) or {}
+        version_name = next((v.get("name") for v in data.get("modelVersions", [])
+                             if str(v.get("id")) == version_id), None) if version_id else None
+        url = getattr(self.args, "source_url", None) or (
+            f"https://civitai.com/models/{model_id}" +
+            (f"?modelVersionId={version_id}" if version_id else ""))
+        try:
+            write_model_info(target_dir, model_id=model_id, source_url=url, model_name=data.get("name"),
+                             version_id=version_id, version_name=version_name)
+        except OSError:
+            self.logger.warning("Could not write model information to %s", target_dir, exc_info=True)
+
     async def _get_model_versions(self, model_id: str) -> List[Tuple[int, str]]:
         """Returns modelVersionId and version name for a model ID."""
-        data = await self._fetch_model_details(model_id)
+        data = await self._source_model_details(model_id)
         if not data:
             return []
         if 'error' in data:
@@ -1471,6 +1765,7 @@ class CivitaiDownloader:
     async def _process_api_items(self, items: List[Dict[str, Any]], target_dir: str, mode_specific_info: Optional[Dict] = None, parent_result_key: Optional[str] = None, model_id: Optional[int] = None) -> None:
         """Processes image items: checks skip conditions, creates download tasks."""
         tasks = []; mode_specific_info = mode_specific_info or {}
+        new_limit = 0 if mode_specific_info.get("_carousel_completion") else mode_specific_info.get("_new_limit", self.max_new_images)
         scheduled_per_model: Dict[int, int] = {}
         tag_to_check = mode_specific_info.get('tag_to_check'); disable_prompt_check = mode_specific_info.get('disable_prompt_check', False); current_tag = mode_specific_info.get('current_tag')
         # DEBUG: Log first item structure to understand API response (only if debug enabled)
@@ -1490,24 +1785,28 @@ class CivitaiDownloader:
             # stops scheduling partway through it. That lets the organizer know
             # that a downloaded image belongs to a multi-image post and use the
             # post's highest rating.
-            gallery_items.extend({
-                "id": item.get("id"),
-                "postId": item.get("postId"),
-                "username": item.get("username"),
-                "browsingLevel": item.get("browsingLevel", item.get("nsfwLevel")),
-                "url": item.get("url"),
-            } for item in items if item.get("id") and item.get("type") != "video")
-        post_image_ids: Dict[str, set[str]] = {}
-        for item in (gallery_items if gallery_items is not None else items):
-            post_id = item.get("postId")
-            image_id = item.get("id")
-            if post_id is not None and image_id and item.get("type") != "video":
-                post_image_ids.setdefault(str(post_id), set()).add(str(image_id))
-        page_post_counts = {post_id: len(image_ids) for post_id, image_ids in post_image_ids.items()}
+            existing_ids = mode_specific_info.get("_gallery_ids")
+            if existing_ids is None:
+                existing_ids = mode_specific_info["_gallery_ids"] = {str(item["id"]) for item in gallery_items}
+            for item in items:
+                image_id = str(item.get("id") or "")
+                if not image_id or item.get("type") == "video" or image_id in existing_ids:
+                    continue
+                existing_ids.add(image_id)
+                gallery_items.append({
+                    "id": item.get("id"), "postId": item.get("postId"), "username": item.get("username"),
+                    "browsingLevel": item.get("browsingLevel", item.get("nsfwLevel")), "url": item.get("url"),
+                })
+            store = mode_specific_info.get("_recovery_store")
+            if store:
+                store.remember_images(items, mode_specific_info.get("_cache_scope"))
         selected_carousel_post_ids = mode_specific_info.setdefault("selected_carousel_post_ids", set())
         new_limit_logged = False
         batch_success_before = self.new_images_downloaded_count
         batch_skipped_before = self._get_result_entry(parent_result_key, model_id).get('skipped_count', 0) if self._get_result_entry(parent_result_key, model_id) else 0
+        tracked_ids = None
+        if gallery_items is not None and self.allow_redownload == 2 and getattr(self, "db_conn", None):
+            tracked_ids = await self._tracked_gallery_ids(items, self.quality, parent_result_key)
         for item in items:
             # Bug #52: Collect modelVersionIds for deep scan (only when enabled)
             if self.deep_scan and parent_result_key and parent_result_key.startswith('username:'):
@@ -1527,14 +1826,20 @@ class CivitaiDownloader:
                 skip_reason = "Image skipped (--videos_only)"; should_skip = True
             result_entry = self._get_result_entry(parent_result_key, model_id)
             # Redownload Check
-            if self.allow_redownload == 2 and await self.check_if_image_downloaded(str(image_id), self.quality, context=parent_result_key):
+            already_tracked = False
+            if self.allow_redownload == 2:
+                if tracked_ids is not None:
+                    already_tracked = str(image_id) in tracked_ids
+                else:
+                    already_tracked = await self.check_if_image_downloaded(str(image_id), self.quality, context=parent_result_key)
+            if already_tracked:
                 skip_reason = "Already tracked"; should_skip = True
                 if current_tag: # Update tags in DB if needed? Requires SELECT+UPDATE - skip for now. Pass.
                     pass # Simpler: Don't update tags on skipped items via this path.
             # Apply local filters before reserving a slot in the new-download limit.
-            item_matches_filters = self._item_matches_filters(item)
-            if not should_skip and not item_matches_filters:
-                skip_reason = "Local filters"
+            filter_reason = self._filter_rejection_reason(item) if not should_skip else None
+            if not should_skip and filter_reason:
+                skip_reason = filter_reason
                 should_skip = True
             if not should_skip and self.allow_redownload == 2:
                 if await self._adopt_existing_image(
@@ -1572,18 +1877,16 @@ class CivitaiDownloader:
                 image_key = f"{parent_result_key}_{image_id}_{self.quality}" if parent_result_key else f"{image_id}_{self.quality}"
                 if image_key in self.scheduled_image_keys:
                     skip_reason = "Duplicate image ID in this run"; should_skip = True
-                else:
-                    self.scheduled_image_keys.add(image_key)
             # The image limit is a soft boundary for a multi-image Gallery post:
             # once a post has an image within the limit, finish the other images
             # from that same post on this API page, even if that adds a few files.
-            if not should_skip and self.max_new_images and (self.new_images_downloaded_count + len(tasks)) >= self.max_new_images:
+            if not should_skip and new_limit and (self._quota_count() + len(tasks)) >= new_limit:
                 post_id = item.get("postId")
                 post_key = str(post_id) if post_id is not None else ""
                 if post_key not in selected_carousel_post_ids:
                     if not new_limit_logged:
                         self.logger.info(
-                            f"New-image limit ({self.max_new_images}) reached; "
+                            f"New-image limit ({new_limit}) reached; "
                             "finishing any carousel posts already selected from this API page."
                         )
                         new_limit_logged = True
@@ -1599,14 +1902,19 @@ class CivitaiDownloader:
                     # Existing files count as a post already present in the run.
                     # If this is a carousel, its other frames may occur later.
                     selected_carousel_post_ids.add(str(post_id))
+                    if getattr(self.args, "verify_existing_posts", False):
+                        mode_specific_info.setdefault("started_carousel_post_ids", set()).add(str(post_id))
                 if result_entry: result_entry['skipped_count'] += 1
                 if skip_reason: self.skipped_reasons_summary[skip_reason] = self.skipped_reasons_summary.get(skip_reason, 0) + 1
                 continue
             # Create Download Task if not skipped
-            tasks.append(self._handle_single_download(item, item_target_dir, current_tag, parent_result_key, model_id))
+            self.scheduled_image_keys.add(image_key)
+            tasks.append(self._handle_single_download(item, item_target_dir, current_tag, parent_result_key, model_id,
+                                                   bool(mode_specific_info.get("_carousel_completion"))))
             post_id = item.get("postId")
             if post_id is not None:
                 selected_carousel_post_ids.add(str(post_id))
+                mode_specific_info.setdefault("started_carousel_post_ids", set()).add(str(post_id))
             if self.max_per_model and self.mode == '3':
                 if model_id is not None:
                     scheduled_per_model[model_id] = scheduled_per_model.get(model_id, 0) + 1
@@ -1614,25 +1922,33 @@ class CivitaiDownloader:
                     for mv_id in item.get('modelVersionIds', []):
                         scheduled_per_model[mv_id] = scheduled_per_model.get(mv_id, 0) + 1
         if tasks:
+            if "_resume_path" in mode_specific_info and not getattr(self, "_carousel_progress_state", None):
+                self._save_gallery_checkpoint(mode_specific_info)
             self.logger.info(f"Scheduled {len(tasks)} image downloads from this API page.")
             await asyncio.gather(*tasks) # Run downloads for this batch
         result_entry = self._get_result_entry(parent_result_key, model_id)
         success_delta = self.new_images_downloaded_count - batch_success_before
         skipped_delta = (result_entry.get('skipped_count', 0) if result_entry else 0) - batch_skipped_before
         self.logger.info(f"API page batch result: downloaded={success_delta}, skipped={skipped_delta}, scheduled={len(tasks)}")
-        if self.max_new_images and self.new_images_downloaded_count > self.max_new_images:
-            self.logger.info(
-                f"Downloaded {self.new_images_downloaded_count - self.max_new_images} extra image(s) "
-                "to complete selected Gallery carousel posts."
-            )
 
     def _item_matches_filters(self, item: Dict[str, Any]) -> bool:
-        """Apply local filters (browsing_levels, resolution, orientation, reactions, meta, prompt words)."""
+        return self._filter_rejection_reason(item) is None
+
+    def _filter_rejection_reason(self, item: Dict[str, Any]) -> Optional[str]:
+        """Apply local filters (author blacklist, browsing_levels, resolution, orientation, reactions, meta, prompt words)."""
+        author_blocklist = getattr(self, "author_blocklist", None)
+        if author_blocklist is not None:
+            author_status = author_blocklist.check_item(item)
+            if author_status == "match":
+                return "Author blacklist"
+            if author_status == "missing_author":
+                return "Missing author"
+
         browsing_levels_raw = getattr(self.args, "browsing_levels", None)
         if browsing_levels_raw:
             allowed_level_mask = self._gallery_browsing_level() or 0
             if not allowed_level_mask:
-                return False
+                return "Rating"
             raw_level = item.get("browsingLevel", item.get("nsfwLevel"))
             level_map = {
                 "none": 1, "pg": 1,
@@ -1649,7 +1965,7 @@ class CivitaiDownloader:
             else:
                 item_level = None
             if allowed_level_mask and (item_level is None or not (item_level & allowed_level_mask)):
-                return False
+                return "Rating"
 
         try:
             width = int(item.get("width") or 0)
@@ -1662,20 +1978,20 @@ class CivitaiDownloader:
         min_w = getattr(self.args, "min_width", 0) or 0
         min_h = getattr(self.args, "min_height", 0) or 0
         if min_w and width < min_w:
-            return False
+            return "Width"
         if min_h and height < min_h:
-            return False
+            return "Height"
 
         orientation = getattr(self.args, "orientation", "any") or "any"
         if orientation != "any":
-            if not width or not height:
-                return False
+            if width <= 0 or height <= 0:
+                return "Orientation / missing dimensions"
             if orientation == "portrait" and not (height > width):
-                return False
+                return "Orientation"
             elif orientation == "landscape" and not (width > height):
-                return False
+                return "Orientation"
             elif orientation == "square" and abs(width - height) > max(width, height) * 0.05:
-                return False
+                return "Orientation"
 
         min_reactions = getattr(self.args, "min_reactions", 0) or 0
         if min_reactions > 0:
@@ -1689,7 +2005,7 @@ class CivitaiDownloader:
                 except (TypeError, ValueError):
                     continue
             if total_reactions < min_reactions:
-                return False
+                return "Reactions"
 
         require_meta = getattr(self.args, "require_meta", False)
         include_raw = getattr(self.args, "include_words", None) or ""
@@ -1699,7 +2015,7 @@ class CivitaiDownloader:
         if require_meta or include_raw.strip() or exclude_raw.strip() or skip_prompt_blacklist or gender_filter != "any":
             meta = extract_image_meta(item)
             if require_meta and (not meta or all(str(v).strip() == "" for v in meta.values())):
-                return False
+                return "Missing metadata"
             prompt_text = str(meta.get("prompt", "") or "")
             # Some metadata exporters append the negative prompt to the prompt text.
             # Never reject an image just because a forbidden word is listed as something to avoid.
@@ -1708,28 +2024,33 @@ class CivitaiDownloader:
             if include_raw.strip():
                 inc_words = [w.strip() for w in include_raw.split(",") if w.strip()]
                 if inc_words and not all(_prompt_contains_any_term(prompt_lower, [word]) for word in inc_words):
-                    return False
+                    return "Required prompt words"
             exclude_terms = [w.strip() for w in exclude_raw.split(",") if w.strip()]
             if exclude_terms and _prompt_contains_any_term(prompt_lower, exclude_terms):
-                return False
+                return "Excluded prompt words"
             # "male gaze" describes a viewpoint/style and often appears on female-only art.
             # Remove that idiom before checking character-gender markers; other explicit male
             # markers (for example "1boy" or "male focus") still reject the image.
             character_prompt = re.sub(r"(?<!\w)male[\W_]+gaze(?!\w)", " ", prompt_lower)
-            if skip_prompt_blacklist and _prompt_contains_any_term(character_prompt, DEFAULT_PROMPT_BLOCKLIST):
-                return False
+            if skip_prompt_blacklist and _prompt_contains_any_term(character_prompt, getattr(self, "prompt_blocklist", DEFAULT_PROMPT_BLOCKLIST)):
+                return "Prompt blacklist"
             female_markers = r"\b(1girl|2girls|3girls|multiple girls|girl|girls|1woman|2women|female|woman|women|lady|ladies|female focus|yuri)\b"
             male_markers = r"\b(1boy|2boys|3boys|multiple boys|boy|boys|1man|2men|male|man|men|guy|guys|male focus|bara|shota)\b"
             has_female = bool(re.search(female_markers, character_prompt))
             has_male = bool(re.search(male_markers, character_prompt))
             if gender_filter == "female_only" and has_male:
-                return False
+                return "Gender prompt filter"
             elif gender_filter == "male_only" and has_female:
-                return False
+                return "Gender prompt filter"
 
-        return True
+        return None
 
-    async def _handle_single_download(self, item: Dict[str, Any], target_dir: str, current_tag: Optional[str] = None, parent_result_key: Optional[str] = None, model_id: Optional[int] = None) -> None:
+    def _quota_count(self):
+        if getattr(getattr(self, "args", None), "separate_carousel_quota", False):
+            return getattr(self, "primary_images_downloaded_count", 0)
+        return self.new_images_downloaded_count
+
+    async def _handle_single_download(self, item: Dict[str, Any], target_dir: str, current_tag: Optional[str] = None, parent_result_key: Optional[str] = None, model_id: Optional[int] = None, carousel_extra: bool = False) -> None:
         """Handles download, meta write, tracking, stats update for one item."""
         image_id = item.get('id'); 
         if not image_id: return
@@ -1740,6 +2061,7 @@ class CivitaiDownloader:
         base_path_no_ext = os.path.join(target_dir, self._clean_path_component(str(image_id)))
         success, final_image_path, reason = await self.download_image(item, target_dir)
         if success and final_image_path:
+             getattr(self, "_gallery_failed_image_ids", set()).discard(str(image_id))
              meta = extract_image_meta(item); username = item.get("username")
              # Bug #38 fix: Extract model name from civitaiResources or baseModel
              model_name_for_meta = None
@@ -1773,6 +2095,13 @@ class CivitaiDownloader:
              # Issue #8: Increment download counters
              self.images_downloaded_count += 1
              self.new_images_downloaded_count += 1
+             if not carousel_extra:
+                 self.primary_images_downloaded_count = getattr(self, "primary_images_downloaded_count", 0) + 1
+                 if getattr(self.args, "separate_carousel_quota", False) and getattr(self.args, "gui_progress", False):
+                     _emit_gui_event("primary-count", count=self.primary_images_downloaded_count)
+             progress = getattr(self, "_carousel_progress_state", None)
+             if progress:
+                 self._report_stage_progress("carousels", progress["done"], progress["total"], progress["started"])
              if getattr(self.args, "gui_progress", False):
                  _emit_gui_event("download-count", count=self.new_images_downloaded_count)
              if self.mode == '3':  # Tag search mode - track per-model counts
@@ -1793,8 +2122,49 @@ class CivitaiDownloader:
         elif not success:
              if result_entry: result_entry['skipped_count'] += 1
              fail_reason = reason or "Download failed"
+             getattr(self, "_gallery_failed_image_ids", set()).add(str(image_id))
+             self._gallery_download_failures = getattr(self, "_gallery_download_failures", 0) + 1
              self.skipped_reasons_summary[fail_reason] = self.skipped_reasons_summary.get(fail_reason, 0) + 1
              self.logger.warning(f"Gallery image {image_id} was not saved: {fail_reason}")
+
+    def _save_gallery_checkpoint(self, info, until=0):
+        path = info.get("_resume_path")
+        if not path:
+            return
+        indexed = bool(info.get("_recovery_store") and info.get("_cache_scope"))
+        data = {
+            "url": info["_resume_url"],
+            "until": until,
+            "selected": sorted(info.get("selected_carousel_post_ids", set())),
+            "started": sorted(info.get("started_carousel_post_ids", set())),
+            "completed": sorted(info.get("completed_carousel_posts", set())),
+            "post_cursors": info.get("post_cursors", {}),
+        }
+        if indexed:
+            data["gallery_index_version"] = 1
+        else:
+            data["gallery_items"] = info.get("gallery_items", [])
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        temporary = path + ".tmp"
+        with open(temporary, "w", encoding="utf-8") as stream:
+            json.dump(data, stream, ensure_ascii=False)
+        os.replace(temporary, path)
+
+    def _save_api_pause(self, info, error):
+        self._save_gallery_checkpoint(info, time.time() + error.delay)
+
+    def _gallery_checkpoint_key(self, initial_url):
+        # Local filters are absent from the API URL and must also match on resume.
+        names = ("orientation", "gender_filter", "min_width", "min_height", "min_reactions",
+                 "require_meta", "include_words", "exclude_words", "skip_prompt_blacklist")
+        policy = {name: getattr(self.args, name, None) for name in names}
+        payload = [initial_url, self.quality, policy, getattr(self, "prompt_blocklist", DEFAULT_PROMPT_BLOCKLIST)]
+        authors = getattr(getattr(self, "author_blocklist", None), "authors", [])
+        if authors:
+            payload.append(sorted(authors))
+        if getattr(self.args, "verify_existing_posts", False):
+            payload.append("verify_existing_posts")
+        return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:20]
 
     async def _run_paginated_download(self, initial_url: str, target_dir: str, mode_specific_info: Optional[Dict] = None, parent_result_key: Optional[str] = None, model_id: Optional[int] = None, deep_scan_pass: Optional[str] = None, continuation_pass: Optional[str] = None) -> int:
         """Handles pagination and processing for an identifier, checking for 'Not Found' errors.
@@ -1808,7 +2178,44 @@ class CivitaiDownloader:
         Returns:
             Number of API items encountered during this pagination pass.
         """
+        info = mode_specific_info if mode_specific_info is not None else {}
+        new_limit = info.get("_new_limit", self.max_new_images)
         url: Optional[str] = initial_url; page_count: int = 0; identifier_status: str = 'Pending'
+        store, scope = info.get("_recovery_store"), info.get("_cache_scope")
+        balanced = info.get("_balanced", False)
+        balance_resume = info.get("_balance_resume", False)
+        restart = getattr(self.args, "restart_scan", False) and not balance_resume
+        if store and scope:
+            checkpoint = os.path.join(target_dir, f".api-resume-{scope}.json")
+            if (self.allow_redownload == 1 and not balance_resume) or restart or not os.path.isfile(checkpoint):
+                store.reset_gallery(scope)
+        if "gallery_items" in info and (self.allow_redownload != 1 or balanced):
+            digest = self._gallery_checkpoint_key(initial_url)
+            path = os.path.join(target_dir, f".api-resume-{digest}.json")
+            info["_resume_path"] = path
+            info.setdefault("_resume_paths", set()).add(path)
+            if os.path.isfile(path) and not restart and (self.allow_redownload != 1 or balance_resume):
+                with open(path, encoding="utf-8") as stream:
+                    saved = json.load(stream)
+                url = self._validate_next_page(saved["url"])
+                if not url:
+                    raise ValueError("Invalid saved API cursor")
+                if saved.get("gallery_index_version") == 1 and store and scope:
+                    info["gallery_items"][:] = store.gallery_images(scope)
+                else:
+                    info["gallery_items"][:] = saved.get("gallery_items", [])
+                    if store and scope:
+                        store.remember_images(info["gallery_items"], scope)
+                info["selected_carousel_post_ids"] = set(saved.get("selected", []))
+                info["started_carousel_post_ids"] = set(saved.get("started", []))
+                info["completed_carousel_posts"] = set(saved.get("completed", []))
+                info["post_cursors"] = saved.get("post_cursors", {})
+                remaining = max(0, saved.get("until", 0) - time.time())
+                self.api_limiter.paused_until = max(
+                    self.api_limiter.paused_until, asyncio.get_running_loop().time() + remaining
+                )
+                self.logger.info("Resuming gallery from saved cursor (%s cached records)", len(info["gallery_items"]))
+        seen_pages = set()
         identifier_reason: Optional[str] = None; identifier_api_items: int = 0
         result_entry = self._get_result_entry(parent_result_key, model_id)
         if not result_entry: self.logger.error(f"Result entry missing for {parent_result_key}/{model_id}"); return 0
@@ -1825,7 +2232,7 @@ class CivitaiDownloader:
             print(f"\n{'='*60}\nStarting: {identifier_display}\n{'='*60}")
 
         # Issue #58: Clear target history if re-downloading (only on initial pass, not deep scan)
-        if not is_continuation_pass and self.allow_redownload == 1 and parent_result_key and ':' in parent_result_key:
+        if not balanced and not is_continuation_pass and self.allow_redownload == 1 and parent_result_key and ':' in parent_result_key:
             target_type, target_value = parent_result_key.split(':', 1)
             cleared_count = self.clear_target_history(target_type, target_value)
             if cleared_count > 0:
@@ -1833,9 +2240,21 @@ class CivitaiDownloader:
                 self.logger.info(f"Cleared {cleared_count} tracked images before re-downloading {parent_result_key}")
 
         while url:
+             if url in seen_pages:
+                 raise RuntimeError("API cursor loop detected")
+             seen_pages.add(url)
+             info["_resume_url"] = url
+             # Save the page before fetching it. A crash during downloads replays
+             # this page; the existing file/SQLite checks prevent duplicates.
+             if "_resume_path" in info:
+                 self._save_gallery_checkpoint(info)
              page_count += 1
              self.logger.info(f"Requesting API page {page_count} for {os.path.basename(target_dir)}{f' [{pass_label}]' if pass_label else ''}")
-             page_data = await self._fetch_api_page(url) # Retries handled inside
+             try:
+                 page_data = await self._fetch_api_page(url)
+             except ApiRateLimitPaused as error:
+                 self._save_api_pause(info, error)
+                 raise
 
              # --- Add Check for Specific "Not Found" Errors on First Page ---
              if page_count == 1 and page_data and isinstance(page_data, dict):
@@ -1888,11 +2307,12 @@ class CivitaiDownloader:
 
                      # Issue #8: Check if image limit reached, stop pagination if so
                       if ((self.max_images and self.images_downloaded_count >= self.max_images)
-                              or (self.max_new_images and self.new_images_downloaded_count >= self.max_new_images)):
-                          reached_limit = self.max_new_images if self.max_new_images and self.new_images_downloaded_count >= self.max_new_images else self.max_images
+                              or (new_limit and self._quota_count() >= new_limit)):
+                          reached_limit = new_limit if new_limit and self._quota_count() >= new_limit else self.max_images
                           self.logger.info(f"Global image limit ({reached_limit}) reached. Stopping pagination.")
                           print(f"\nReached image limit of {reached_limit}. Stopping download.")
                           identifier_status = 'Completed (Limit Reached)'
+                          info["_limit_reached"] = True
                           break  # Exit pagination loop
 
                  elif page_count == 1: # No items on the first page (and not a "Not Found" error)
@@ -1902,15 +2322,25 @@ class CivitaiDownloader:
                           print(f"Info for '{parent_result_key}': Identifier found, but no images associated with it.")
 
 
-                 url = self._validate_next_page(metadata.get('nextPage'))
+                 url = self._next_gallery_page(url, metadata) if "gallery_items" in info else self._validate_next_page(metadata.get('nextPage'))
                  if not url: # No more pages
                       if identifier_status != 'Failed (Not Found)': # Avoid overwriting specific failure
                          if identifier_status == 'Processing': identifier_status = 'Completed'
                          elif identifier_status == 'Pending': identifier_status = 'Completed (No Items Found)'
                       self.logger.debug(f"No next page found for {os.path.basename(target_dir)}."); break
-                 else: await asyncio.sleep(1)
+                 elif balanced and info.get("_page_budget") and page_count >= info["_page_budget"]:
+                      # Yield even when a version contains many already-seen
+                      # images. Resume at the next page on its next turn.
+                      info["_resume_url"] = url
+                      info["_limit_reached"] = True
+                      self._save_gallery_checkpoint(info)
+                      break
+                 elif "gallery_items" not in info:
+                      await asyncio.sleep(1)
              else: # Fetch failed or returned 404 etc.
                  fetch_fail_reason = f"Failed to fetch API page {page_count}"
+                 if "gallery_items" in info:
+                     raise RuntimeError(fetch_fail_reason)
                  if url in self.failed_urls: fetch_fail_reason += " (check logs for specific URL error)"
                  if page_count == 1: identifier_status = 'Failed'; identifier_reason = fetch_fail_reason
                  else: identifier_status = 'Completed (Fetch Error on Subsequent Page)'; identifier_reason = fetch_fail_reason
@@ -1951,23 +2381,511 @@ class CivitaiDownloader:
 
         return identifier_api_items
 
+    async def _recover_incoming(self, staging_dir, target_dir, store, context):
+        """Organize completed staged images; leave partial and unidentified files intact."""
+        extensions = {".png", ".jpg", ".jpeg", ".webp", ".avif", ".gif"}
+        ids = []
+        for entry in os.scandir(staging_dir):
+            stem, ext = os.path.splitext(entry.name)
+            if entry.is_file() and stem.isdigit() and ext.lower() in extensions:
+                valid, reason = validate_image_file(Path(entry.path))
+                if valid:
+                    ids.append(stem)
+                else:
+                    self.logger.warning("Leaving invalid staged file %s untouched: %s", entry.path, reason)
+        ids = list(dict.fromkeys(ids))
+        if not ids:
+            return
+        # Older runs already recorded gallery metadata in their checkpoints.
+        # Import it locally before recovery; one API request per orphan can
+        # otherwise stall startup for hours on a large staging folder.
+        for name in os.listdir(staging_dir):
+            if not (name.startswith(".api-resume-") and name.endswith(".json")):
+                continue
+            try:
+                with open(os.path.join(staging_dir, name), encoding="utf-8") as stream:
+                    checkpoint = json.load(stream)
+                records = checkpoint.get("gallery_items", [])
+                if isinstance(records, list):
+                    store.remember_images(item for item in records if isinstance(item, dict))
+            except (OSError, ValueError, TypeError):
+                self.logger.warning("Could not import recovery checkpoint %s", name, exc_info=True)
+        items = []
+        missing = []
+        for image_id in ids:
+            item = store.image(image_id)
+            if item:
+                items.append(item)
+            else:
+                missing.append(image_id)
+        # Unknown files are matched against ordinary gallery pages as the
+        # download resumes. Do not issue thousands of individual API lookups.
+        if items:
+            self.logger.info("Recovering %s completed images from .incoming", len(items))
+            # Include known siblings so a partially staged carousel retains
+            # its grouping and highest known rating.
+            organized = {str(item["id"]): item for item in items}
+            for post_id in {str(item["postId"]) for item in items if item.get("postId") is not None}:
+                for sibling in store.post_images(post_id):
+                    organized.setdefault(str(sibling["id"]), sibling)
+            await self._organize_model_gallery(target_dir, list(organized.values()), context)
+        if missing:
+            self.logger.info(
+                "Keeping %s unidentified images in .incoming until matching gallery metadata is found.", len(missing)
+            )
+
+    def _mark_gallery_limit_reached(self, result_key):
+        entry = self.run_results.get(result_key)
+        if entry is not None:
+            entry.update(status="Completed (Limit Reached)", reason="New-image limit reached during local post audit.")
+
+    @staticmethod
+    def _local_repair_image_ids(target):
+        return {os.path.splitext(name)[0] for directory, _, files in os.walk(target)
+                     for name in files if os.path.splitext(name)[1].lower() in
+                     (".png", ".jpg", ".jpeg", ".webp", ".avif", ".gif")
+                     and os.path.splitext(name)[0].isdigit()}
+
+    def _shared_repair_metadata(self, targets):
+        """Reuse globally unique image IDs already indexed in other model folders."""
+        needed = set()
+        def report(phase, number):
+            if getattr(self.args, "gui_progress", False):
+                _emit_gui_event("repair-prepare", phase=phase, done=number, total=len(targets))
+        for number, target in enumerate(targets, 1):
+            report("files", number - 1)
+            needed.update(self._local_repair_image_ids(target))
+        shared = {}
+        for number, target in enumerate(targets, 1):
+            report("indexes", number - 1)
+            index = os.path.join(target, ".gallery-recovery.sqlite3")
+            if not os.path.isfile(index):
+                continue
+            try:
+                uri = Path(index).resolve().as_uri() + "?mode=ro"
+                connection = sqlite3.connect(uri, uri=True, timeout=10)
+                try:
+                    for image_id, payload in connection.execute("SELECT image_id, payload FROM images WHERE post_id IS NOT NULL"):
+                        if image_id in needed and image_id not in shared:
+                            shared[image_id] = json.loads(payload)
+                finally:
+                    connection.close()
+            except (sqlite3.Error, ValueError):
+                self.logger.warning("Could not read shared image metadata from %s", index, exc_info=True)
+        report("indexes", len(targets))
+        return shared
+
+    async def _index_legacy_repair_folder(self, target, query):
+        """Find post IDs for legacy files using gallery metadata only."""
+        image_ids = self._local_repair_image_ids(target)
+        total_images = len(image_ids)
+        if not image_ids:
+            return True
+        store = GalleryRecoveryStore(target)
+        try:
+            indexed = {str(row[0]) for row in store.connection.execute("SELECT image_id FROM images WHERE post_id IS NOT NULL")}
+            image_ids -= indexed
+            shared = getattr(self, "_repair_shared_metadata", {})
+            reused = [shared[image_id] for image_id in image_ids if image_id in shared]
+            if reused:
+                store.remember_images(reused)
+                image_ids.difference_update(str(item["id"]) for item in reused)
+                self.logger.info("Reused %s indexed image records for %s", len(reused), target)
+            index_started = time.monotonic()
+            initial_matched = total_images - len(image_ids)
+            def report_index(pages):
+                if getattr(self.args, "gui_progress", False):
+                    _emit_gui_event("repair-index", matched=total_images - len(image_ids),
+                                    total=total_images, pages=pages, initial_matched=initial_matched,
+                                    elapsed=time.monotonic() - index_started)
+                if pages and pages % 50 == 0:
+                    self.logger.info("Legacy index %s: %s pages, %s/%s local images matched.",
+                                     target, pages, total_images - len(image_ids), total_images)
+            unmatched_raw = store.state("legacy_unmatched_ids")
+            if unmatched_raw:
+                try:
+                    image_ids -= {str(x) for x in json.loads(unmatched_raw)}
+                except (ValueError, TypeError):
+                    pass
+            pages = 0
+            report_index(pages)
+            if not image_ids:
+                store.save_state("legacy_next_url", None)
+                store.save_state("legacy_index_pending", None)
+                return True
+            params = dict(query, sort="Oldest", period="AllTime", type="image", withMeta="false", browsingLevel=31)
+            first_url = self._image_api_url(**params)
+            saved_url = store.state("legacy_next_url")
+            url = first_url
+            if saved_url and self._validate_next_page(saved_url):
+                parsed = urlparse(saved_url)
+                saved_params = dict(parse_qsl(parsed.query))
+                expected = dict(parse_qsl(urlparse(first_url).query))
+                if parsed.path == urlparse(first_url).path and all(
+                    saved_params.get(key) == value for key, value in expected.items()
+                ):
+                    url = saved_url
+            store.save_state("legacy_index_pending", "1")
+            seen = set()
+            dry_pages = 0
+            max_dry_pages = 50
+            while url:
+                if url in seen:
+                    raise RuntimeError("Legacy gallery cursor loop")
+                seen.add(url)
+                page = await self._fetch_api_page(url)
+                if page is None:
+                    raise RuntimeError("Could not index legacy gallery page")
+                matches = [item for item in page.get("items", [])
+                           if str(item.get("id")) in image_ids and item.get("postId") is not None]
+                image_ids.difference_update(str(item["id"]) for item in matches)
+                if matches:
+                    dry_pages = 0
+                else:
+                    dry_pages += 1
+                pages += 1
+                next_url = self._next_gallery_page(url, page.get("metadata", {}))
+                # Commit matched records and the cursor together. Empty pages
+                # need only a periodic checkpoint; replaying them is harmless.
+                if matches or pages % 10 == 0 or not next_url:
+                    store.remember_images(matches, legacy_checkpoint=next_url)
+                shared.update({str(item["id"]): item for item in matches})
+                report_index(pages)
+                if not image_ids:
+                    store.save_state("legacy_next_url", None)
+                    store.save_state("legacy_index_pending", None)
+                    return True
+                if next_url and dry_pages >= max_dry_pages:
+                    self.logger.info(
+                        "Legacy index %s: stopping after %s consecutive pages with no new local matches (%s unmatched remain).",
+                        target, dry_pages, len(image_ids),
+                    )
+                    break
+                url = next_url
+            missing = len(image_ids)
+            if missing:
+                self.logger.warning("Legacy folder %s: %s files could not be matched to published posts.", target, missing)
+                existing_unmatched = set()
+                if unmatched_raw:
+                    try:
+                        existing_unmatched = {str(x) for x in json.loads(unmatched_raw)}
+                    except (ValueError, TypeError):
+                        existing_unmatched = set()
+                store.save_state("legacy_unmatched_ids", json.dumps(sorted(existing_unmatched | image_ids)))
+            store.save_state("legacy_next_url", None)
+            store.save_state("legacy_index_pending", None)
+            return True
+        finally:
+            store.close()
+
+    async def repair_downloads(self):
+        """Repair local posts; legacy folders may require a metadata-only gallery scan."""
+        root = self.output_dir
+        if not os.path.isdir(root):
+            raise ValueError(f"Downloads directory does not exist: {root}")
+        targets = []
+        unindexed = []
+        for directory, children, files in os.walk(root):
+            children[:] = [name for name in children if name not in (".incoming", "Карусель")]
+            if ".gallery-recovery.sqlite3" in files:
+                targets.append(directory)
+                children[:] = []
+            elif os.path.basename(os.path.dirname(directory)) in ("Model_ID_Search", "Model_Version_ID_Search"):
+                unindexed.append(directory)
+                children[:] = []
+        targets.extend(unindexed)
+        self.logger.info("Carousel repair: %s folders under %s (%s need metadata indexing)", len(targets), root, len(unindexed))
+        failures = 0
+        try:
+            self._repair_shared_metadata = self._shared_repair_metadata(targets)
+            for number, target in enumerate(sorted(targets), 1):
+                name = os.path.basename(target)
+                match = re.search(r"\[(\d+)\]$", name)
+                plain_model = re.fullmatch(r"model_(\d+)", name, re.IGNORECASE)
+                is_version = os.path.basename(os.path.dirname(target)) == "Model_Version_ID_Search"
+                version_match = re.search(r"(?:\[(\d+)\]|modelVersion_(\d+))$", name, re.IGNORECASE) if is_version else None
+                if version_match:
+                    version_id = next(value for value in version_match.groups() if value)
+                    context = "modelVersion:" + version_id
+                elif match:
+                    context = "model:" + match.group(1)
+                elif plain_model:
+                    context = "model:" + plain_model.group(1)
+                else:
+                    version = re.fullmatch(r"modelVersion_(\d+)", name, re.IGNORECASE)
+                    context = ("modelVersion:" + version.group(1) if version else
+                               "repair:" + hashlib.sha256(os.path.normcase(target).encode()).hexdigest()[:16])
+                self.logger.info("Carousel repair folder %s/%s: %s", number, len(targets), target)
+                self.run_results.setdefault(context, {
+                    "success_count": 0, "skipped_count": 0, "no_meta_count": 0,
+                    "api_items": 0, "status": "Processing", "reason": None, "sub_details": {},
+                })
+                _emit_gui_event("repair-folder", done=number, total=len(targets), folder=target)
+                try:
+                    index = os.path.join(target, ".gallery-recovery.sqlite3")
+                    pending = False
+                    if os.path.isfile(index):
+                        store = GalleryRecoveryStore(target)
+                        try:
+                            pending = bool(store.state("legacy_index_pending"))
+                            indexed_ids = {str(row[0]) for row in store.connection.execute(
+                                "SELECT image_id FROM images WHERE post_id IS NOT NULL")}
+                            unmatched_raw = store.state("legacy_unmatched_ids")
+                            if unmatched_raw:
+                                try:
+                                    indexed_ids.update(str(x) for x in json.loads(unmatched_raw))
+                                except (ValueError, TypeError):
+                                    pass
+                            pending = pending or bool(self._local_repair_image_ids(target) - indexed_ids)
+                        finally:
+                            store.close()
+                    if not os.path.isfile(index) or pending:
+                        if version_match:
+                            query = {"modelVersionId": version_id}
+                        elif match and not is_version:
+                            query = {"modelId": match.group(1)}
+                        elif plain_model and not is_version:
+                            query = {"modelId": plain_model.group(1)}
+                        else:
+                            self.logger.warning("Cannot resolve model ID for legacy folder %s", target)
+                            failures += 1
+                            if os.path.isfile(index):
+                                await self._verify_local_gallery_posts(target, context)
+                            continue
+                        self.logger.info("Indexing legacy files using gallery metadata: %s", target)
+                        if not await self._index_legacy_repair_folder(target, query):
+                            failures += 1
+                    self.run_results.setdefault(context, {
+                        "success_count": 0, "skipped_count": 0, "no_meta_count": 0,
+                        "api_items": 0, "status": "Processing", "reason": None, "sub_details": {},
+                    })
+                    await self._verify_local_gallery_posts(target, context)
+                    if os.path.normcase(os.path.abspath(target)) not in getattr(self, "_incomplete_audit_targets", set()):
+                        self.run_results[context]["status"] = "Completed"
+                    if os.path.normcase(os.path.abspath(target)) in getattr(self, "_incomplete_audit_targets", set()):
+                        self.logger.warning("Carousel repair incomplete for %s; rerun to retry failed posts.", target)
+                        failures += 1
+                except ApiRateLimitPaused:
+                    self.logger.warning("Carousel repair paused by API rate limit; rerun to resume.")
+                    return False
+                except Exception:
+                    failures += 1
+                    self.logger.exception("Carousel repair failed for %s; continuing.", target)
+            self.logger.info("Carousel repair finished: %s indexed folders, %s without index, %s failures, %s new images.",
+                             len(targets), len(unindexed), failures, self.new_images_downloaded_count)
+            return failures == 0
+        finally:
+            if self._client and not self._client.is_closed:
+                await self._client.aclose()
+            if self.db_conn:
+                self.db_conn.close()
+
+    def _local_audit_scope(self, context):
+        return self._gallery_checkpoint_key(
+            "local-post-audit:" + str(context) + ":levels=" + str(self._gallery_browsing_level())
+            + ":nsfw=" + str(getattr(self.args, "gallery_nsfw", "Account"))
+        )
+
+    async def _verify_local_gallery_posts(self, target_dir, context):
+        """Audit indexed local posts before the normal gallery cursor or quotas."""
+        if not getattr(self.args, "verify_existing_posts", False) or self.allow_redownload == 1:
+            return 0
+        audited = getattr(self, "_audited_targets", set())
+        target_key = os.path.normcase(os.path.abspath(target_dir))
+        if target_key in audited:
+            return 0
+        os.makedirs(target_dir, exist_ok=True)
+        staging = os.path.join(target_dir, ".incoming")
+        os.makedirs(staging, exist_ok=True)
+        store = GalleryRecoveryStore(target_dir)
+        organized = {}
+        before = self.new_images_downloaded_count
+        audit_scope = None
+        last_completed = None
+        audit_finished = False
+        cursor_blocked = False
+        try:
+            await self._recover_incoming(staging, target_dir, store, context)
+            groups = store.indexed_posts()
+            local = {}
+            for post_id, items in groups.items():
+                present = [item for item in items if self._find_existing_image_path(str(item["id"]), target_dir)]
+                if present:
+                    local[post_id] = present
+            self.logger.info("Checking %s locally indexed posts before gallery download.", len(local))
+            scope = self._local_audit_scope(context)
+            audit_scope = scope
+            position = store.audit_position(scope)
+            ordered = sorted(local.items(), key=lambda pair: pair[0])
+            remaining = [(post_id, items) for post_id, items in ordered if position is None or post_id > position]
+            last_completed = position
+            if position:
+                self.logger.info("Resuming local post audit after post %s (%s remaining).", position, len(remaining))
+            audit_started = time.monotonic()
+            self._report_stage_progress("carousels", len(local) - len(remaining), len(local), audit_started, force=True)
+            idx = 0
+            completed_before = len(local) - len(remaining)
+            while idx < len(remaining):
+                if self.max_new_images and self._quota_count() >= self.max_new_images:
+                    self.logger.info("Local post audit paused at the new-image limit; rerun to continue.")
+                    break
+                if self.max_images and self.images_downloaded_count >= self.max_images:
+                    break
+                batch_limit = 20
+                if self.max_new_images:
+                    rem_new = max(1, self.max_new_images - self._quota_count())
+                    batch_limit = min(batch_limit, max(1, rem_new // 4))
+                if self.max_images:
+                    rem_total = max(1, self.max_images - self.images_downloaded_count)
+                    batch_limit = min(batch_limit, max(1, rem_total // 4))
+                batch = remaining[idx:idx + batch_limit]
+                idx += len(batch)
+                batch_post_ids = [pid for pid, _ in batch]
+                frames = [item for _, items in batch for item in items]
+                info = {
+                    "disk_scan_root": target_dir,
+                    "gallery_items": frames,
+                    "selected_carousel_post_ids": set(batch_post_ids),
+                    "started_carousel_post_ids": set(batch_post_ids),
+                    "_recovery_store": store,
+                    "_cache_scope": scope,
+                    "_local_audit": True,
+                }
+                try:
+                    await self._complete_known_gallery_carousels(staging, frames, info, context)
+                finally:
+                    organized.update({str(item["id"]): item for item in frames})
+                    batch_completed = info.get("completed_carousel_posts", set())
+                    incomplete_posts = info.get("_incomplete_carousel_posts", set())
+                    if info.get("_incomplete_carousel_post"):
+                        incomplete_posts = set(incomplete_posts) | {info["_incomplete_carousel_post"]}
+                    limit_reached_now = (
+                        (self.max_new_images and self._quota_count() >= self.max_new_images)
+                        or (self.max_images and self.images_downloaded_count >= self.max_images)
+                    )
+                    for pid in batch_post_ids:
+                        if pid in incomplete_posts:
+                            cursor_blocked = True
+                            break
+                        if pid not in batch_completed:
+                            if not limit_reached_now:
+                                cursor_blocked = True
+                            break
+                        if not cursor_blocked:
+                            last_completed = pid
+                    if incomplete_posts:
+                        cursor_blocked = True
+                number = completed_before + idx
+                self._report_stage_progress("carousels", number, len(local), audit_started)
+                if number % 50 < len(batch) or number == len(local):
+                    self.logger.info("Local post audit: %s/%s checked.", number, len(local))
+            else:
+                audit_finished = not cursor_blocked
+            if cursor_blocked:
+                incomplete = getattr(self, "_incomplete_audit_targets", set())
+                incomplete.add(target_key)
+                self._incomplete_audit_targets = incomplete
+            audited.add(target_key)
+            self._audited_targets = audited
+        finally:
+            try:
+                if organized:
+                    await self._organize_model_gallery(target_dir, list(organized.values()), context)
+                # Commit the checkpoint only after the files have been organized.
+                if audit_scope:
+                    store.save_audit_position(audit_scope, None if audit_finished else last_completed)
+            finally:
+                store.close()
+        return self.new_images_downloaded_count - before
+
+    def _write_model_info_txt(
+        self,
+        target_dir: str,
+        *,
+        model_id: Optional[Any] = None,
+        model_version_id: Optional[Any] = None,
+        title: Optional[str] = None,
+        url: Optional[str] = None,
+    ) -> None:
+        """Write a human-readable model_info.txt with full title and Civitai URL."""
+        if not target_dir:
+            return
+        os.makedirs(target_dir, exist_ok=True)
+        info_path = os.path.join(target_dir, "model_info.txt")
+        if os.path.isfile(info_path):
+            return
+        resolved_title = (title or "").strip() or os.path.basename(os.path.abspath(target_dir))
+        resolved_url = (url or "").strip()
+        if not resolved_url:
+            if model_id and model_version_id:
+                resolved_url = f"https://civitai.com/models/{model_id}?modelVersionId={model_version_id}"
+            elif model_id:
+                resolved_url = f"https://civitai.com/models/{model_id}"
+            elif model_version_id:
+                resolved_url = f"https://civitai.com/model-versions/{model_version_id}"
+        lines = [f"Название: {resolved_title}"]
+        if resolved_url:
+            lines.append(f"Ссылка: {resolved_url}")
+        if model_id:
+            lines.append(f"Model ID: {model_id}")
+        if model_version_id:
+            lines.append(f"Version ID: {model_version_id}")
+        try:
+            tmp_path = info_path + ".tmp"
+            with open(tmp_path, "w", encoding="utf-8") as stream:
+                stream.write("\n".join(lines) + "\n")
+            os.replace(tmp_path, info_path)
+        except OSError as exc:
+            self.logger.warning("Could not write model_info.txt in %s: %s", target_dir, exc)
+
     async def _run_model_version_gallery_download(
+        self, url: str, target_dir: str, mode_specific_info: Optional[Dict[str, Any]],
+        parent_result_key: str, model_version_id: Optional[int],
+    ) -> int:
+        os.makedirs(target_dir, exist_ok=True)
+        if model_version_id is not None and not (mode_specific_info or {}).get("_balanced"):
+            self._write_model_info_txt(target_dir, model_version_id=model_version_id)
+        audit_count = 0
+        if model_version_id is not None and not (mode_specific_info or {}).get("_balanced"):
+            audit_count = await self._verify_local_gallery_posts(target_dir, parent_result_key)
+            if audit_count and self.max_new_images and self._quota_count() >= self.max_new_images:
+                self._mark_gallery_limit_reached(parent_result_key)
+                return audit_count
+        store = GalleryRecoveryStore(target_dir)
+        try:
+            return audit_count + await self._run_model_version_gallery_download_with_store(
+                url, target_dir, mode_specific_info, parent_result_key, model_version_id, store
+            )
+        finally:
+            store.close()
+
+    async def _run_model_version_gallery_download_with_store(
         self,
         url: str,
         target_dir: str,
         mode_specific_info: Optional[Dict[str, Any]],
         parent_result_key: str,
-        model_version_id: int,
+        model_version_id: Optional[int],
+        store: GalleryRecoveryStore,
     ) -> int:
         info = dict(mode_specific_info or {})
         gallery_items: List[Dict[str, Any]] = []
+        balance_state = info.get("_balance_state")
+        if balance_state is not None:
+            balance_state["gallery_items"] = gallery_items
+        failures_before = getattr(self, "_gallery_download_failures", 0)
         staging_dir = os.path.join(target_dir, ".incoming")
         os.makedirs(staging_dir, exist_ok=True)
+        if not info.get("_balanced"):
+            await self._recover_incoming(staging_dir, target_dir, store, parent_result_key)
         info.update({
             "disk_scan_root": target_dir,
             "gallery_items": gallery_items,
             "selected_carousel_post_ids": set(),
+            "started_carousel_post_ids": set(),
             "model_version_id": model_version_id,
+            "_recovery_store": store,
+            "_cache_scope": self._gallery_checkpoint_key(url),
         })
         try:
             total = await self._run_paginated_download(
@@ -1988,17 +2906,41 @@ class CivitaiDownloader:
             except OSError:
                 pass
             raise
+        new_limit = info.get("_new_limit", self.max_new_images)
         if ((self.max_images and self.images_downloaded_count >= self.max_images)
-                or (self.max_new_images and self.new_images_downloaded_count >= self.max_new_images)):
-            extra_api_items = await self._complete_known_gallery_carousels(
-                staging_dir, gallery_items, info, parent_result_key
-            )
+                or (new_limit and self._quota_count() >= new_limit)
+                or info.get("post_cursors") or info.get("started_carousel_post_ids")
+                or (info.get("_balanced") and info.get("_limit_reached"))):
+            try:
+                extra_api_items = await self._complete_known_gallery_carousels(
+                    staging_dir, gallery_items, info, parent_result_key
+                )
+            except Exception:
+                self.logger.exception("Carousel completion interrupted; organizing completed files.")
+                try:
+                    await self._organize_model_gallery(target_dir, gallery_items, parent_result_key)
+                except Exception:
+                    self.logger.exception("Remaining files will be recovered from .incoming on the next run.")
+                raise
             total += extra_api_items
             result_entry = self._get_result_entry(parent_result_key)
             if result_entry:
                 result_entry["api_items"] = result_entry.get("api_items", 0) + extra_api_items
-        await self._organize_model_gallery(target_dir, gallery_items, parent_result_key)
-        await self._move_legacy_model_previews(target_dir)
+        if balance_state is not None:
+            balance_state["exhausted"] = not info.get("_limit_reached", False)
+        if not info.get("_balanced"):
+            await self._organize_model_gallery(target_dir, gallery_items, parent_result_key)
+            await self._move_legacy_model_previews(target_dir)
+        if getattr(self, "_gallery_download_failures", 0) != failures_before:
+            self._save_gallery_checkpoint(info)
+            self.logger.warning("Some downloads failed; the gallery checkpoint was retained for retry.")
+        elif info.get("post_cursors"):
+            self._save_gallery_checkpoint(info)
+            self.logger.warning("Some posts could not be verified completely; checkpoint retained for retry.")
+        elif not info.get("_limit_reached"):
+            for path in info.get("_resume_paths", set()):
+                if os.path.isfile(path):
+                    os.remove(path)
         try:
             os.rmdir(staging_dir)
         except OSError:
@@ -2006,115 +2948,120 @@ class CivitaiDownloader:
         return total
 
     async def _run_model_id_download(self, model_id: str, target_dir: str, parent_result_key: str) -> int:
-        """Downloads all images for a Model ID by resolving its modelVersionIds first."""
-        result_entry = self._get_result_entry(parent_result_key)
-        if not result_entry:
-            return 0
-
-        print(f"\n{'='*60}\nStarting: {parent_result_key}\n{'='*60}")
-
-        if self.allow_redownload == 1 and parent_result_key and ':' in parent_result_key:
-            target_type, target_value = parent_result_key.split(':', 1)
-            cleared_count = self.clear_target_history(target_type, target_value)
-            if cleared_count > 0:
-                print(f"Cleared {cleared_count} previous downloads for {target_type}: {target_value}")
-                self.logger.info(f"Cleared {cleared_count} tracked images before re-downloading {parent_result_key}")
-
-        versions = await self._get_model_versions(model_id)
-        if not versions:
-            result_entry['status'] = 'Failed (No Model Versions Found)'
-            result_entry['reason'] = 'Could not resolve modelId to modelVersionIds'
-            print(f"Error for '{parent_result_key}': Could not resolve model versions.")
-            return 0
-
-        self.logger.info(f"Resolved model {model_id} to {len(versions)} model versions.")
-        total_api_items = 0
-        gallery_items: List[Dict[str, Any]] = []
-        staging_dir = os.path.join(target_dir, ".incoming")
-        os.makedirs(staging_dir, exist_ok=True)
-        selected_carousel_post_ids: set[str] = set()
-        gallery_mode_info: Dict[str, Any] = {
-            "disk_scan_root": target_dir,
-            "gallery_items": gallery_items,
-            "selected_carousel_post_ids": selected_carousel_post_ids,
+        """Traverse the model gallery once, across all versions in API sort order."""
+        params = {
+            "modelId": model_id,
+            "sort": self.args.gallery_sort,
+            "period": self.args.gallery_period,
+            "type": "image",
+            "withMeta": "true",
         }
-        for version_id, version_name in versions:
-            if ((self.max_images and self.images_downloaded_count >= self.max_images)
-                    or (self.max_new_images and self.new_images_downloaded_count >= self.max_new_images)):
-                break
-            gallery_params = {
-                "modelVersionId": version_id,
-                "sort": self.args.gallery_sort,
-                "period": self.args.gallery_period,
-                "type": "image",
-            }
-            browsing_level = self._gallery_browsing_level()
-            if browsing_level is not None:
-                gallery_params["browsingLevel"] = browsing_level
-            elif self.args.gallery_nsfw != "Account":
-                gallery_params["nsfw"] = self.args.gallery_nsfw
-            if self.args.gallery_base_models: gallery_params["baseModels"] = self.args.gallery_base_models
-            if self.args.gallery_username: gallery_params["username"] = self.args.gallery_username
-            if self.args.gallery_tag_ids:
-                tag_ids = [tag.strip() for tag in self.args.gallery_tag_ids.split(",") if tag.strip()]
-                if not all(tag.isdigit() for tag in tag_ids):
-                    raise ValueError("Gallery tag filters must be numeric Civitai tag IDs.")
-                gallery_params["tags"] = ",".join(tag_ids)
-            url = self._image_api_url(**gallery_params)
-            gallery_mode_info["model_version_id"] = version_id
-            try:
-                total_api_items += await self._run_paginated_download(
-                    url,
-                    staging_dir,
-                    mode_specific_info=gallery_mode_info,
-                    parent_result_key=parent_result_key,
-                    continuation_pass=f"modelVersion:{version_id} ({version_name})"
-                )
-            except Exception:
-                self.logger.exception("Gallery download failed; organizing files completed before the failure.")
-                try:
-                    await self._organize_model_gallery(target_dir, gallery_items, parent_result_key)
-                    await self._move_legacy_model_previews(target_dir)
-                except Exception:
-                    self.logger.exception("Could not fully organize Gallery files after the download failure.")
-                try:
-                    os.rmdir(staging_dir)
-                except OSError:
-                    pass
-                raise
-
-        if ((self.max_images and self.images_downloaded_count >= self.max_images)
-                or (self.max_new_images and self.new_images_downloaded_count >= self.max_new_images)):
-            extra_api_items = await self._complete_known_gallery_carousels(
-                staging_dir, gallery_items, gallery_mode_info, parent_result_key
-            )
-            total_api_items += extra_api_items
-            result_entry["api_items"] = result_entry.get("api_items", 0) + extra_api_items
-        await self._organize_model_gallery(target_dir, gallery_items, parent_result_key)
-        await self._move_legacy_model_previews(target_dir)
-        try:
-            os.rmdir(staging_dir)
-        except OSError:
-            self.logger.info(f"Gallery staging folder retained for recovery: {staging_dir}")
-
-        if result_entry.get('status') not in {'Failed (No Model Versions Found)', 'Failed (Not Found)'}:
-            if ((self.max_images and self.images_downloaded_count >= self.max_images)
-                    or (self.max_new_images and self.new_images_downloaded_count >= self.max_new_images)):
-                result_entry['status'] = 'Completed (Limit Reached)'
-            elif result_entry.get('api_items', 0) == 0:
-                result_entry['status'] = 'Completed (No Items Found)'
+        browsing_level = self._gallery_browsing_level()
+        if browsing_level is not None:
+            params["browsingLevel"] = browsing_level
+        elif self.args.gallery_nsfw != "Account":
+            params["nsfw"] = self.args.gallery_nsfw
+        if self.args.gallery_base_models:
+            params["baseModels"] = self.args.gallery_base_models
+        if self.args.gallery_username:
+            params["username"] = self.args.gallery_username
+        if self.args.gallery_tag_ids:
+            tag_ids = [tag.strip() for tag in self.args.gallery_tag_ids.split(",") if tag.strip()]
+            if not all(tag.isdigit() for tag in tag_ids):
+                raise ValueError("Gallery tag filters must be numeric Civitai tag IDs.")
+            params["tags"] = ",".join(tag_ids)
+        audit_count = await self._verify_local_gallery_posts(target_dir, parent_result_key)
+        if audit_count and self.max_new_images and self._quota_count() >= self.max_new_images:
+            self._mark_gallery_limit_reached(parent_result_key)
+            return audit_count
+        if getattr(self.args, "balanced_versions", False):
+            self._write_model_info_txt(target_dir, model_id=model_id)
+            return audit_count + await self._run_balanced_model_download(model_id, target_dir, parent_result_key, params)
+        if not os.path.isfile(os.path.join(target_dir, "model_info.txt")):
+            model_title = None
+            base_name = os.path.basename(os.path.abspath(target_dir))
+            if base_name and not re.fullmatch(r"model_\d+", base_name, re.IGNORECASE):
+                model_title = base_name
             else:
-                result_entry['status'] = 'Completed'
+                details = await self._fetch_model_details(model_id)
+                if isinstance(details, dict) and details.get("name"):
+                    model_title = str(details["name"]).strip()
+            self._write_model_info_txt(target_dir, model_id=model_id, title=model_title)
+        self.logger.info("Scanning combined gallery for model %s", model_id)
+        return audit_count + await self._run_model_version_gallery_download(
+            self._image_api_url(**params), target_dir, None, parent_result_key, None
+        )
 
-        if not self.disable_sorting and str(result_entry.get('status', '')).startswith('Completed'):
-            self.logger.info(f"Running sorting for: {target_dir}")
-            await self._sort_images_by_model_name(target_dir)
+    async def _run_balanced_model_download(self, model_id, target_dir, context, common_params):
+        """Round-robin version cursors, redistributing unused new-image quota."""
+        versions = await self._get_model_versions(model_id)
+        versions = list(dict(versions).items())
+        if not versions:
+            raise RuntimeError(f"Could not resolve versions for model {model_id}.")
+        os.makedirs(target_dir, exist_ok=True)
+        store = GalleryRecoveryStore(target_dir)
+        try:
+            incoming = os.path.join(target_dir, ".incoming")
+            os.makedirs(incoming, exist_ok=True)
+            await self._recover_incoming(incoming, target_dir, store, context)
+        finally:
+            store.close()
+        if self.allow_redownload == 1 and ":" in context:
+            target_type, target_value = context.split(":", 1)
+            self.clear_target_history(target_type, target_value)
 
-        print(f"\n{'='*60}\nCompleted: {parent_result_key}")
-        print(f"Status: {result_entry.get('status', 'Unknown')}")
-        print(f"Downloaded: {result_entry.get('success_count', 0)} | Skipped: {result_entry.get('skipped_count', 0)} | API items: {result_entry.get('api_items', 0)}")
-        print(f"{'='*60}\n")
-        return total_api_items
+        states = {version_id: {"name": name, "exhausted": False, "visited": False, "gallery_items": []}
+                  for version_id, name in versions}
+        active = list(states)
+        total = 0
+        limit = self.max_new_images
+        self.logger.info("Balanced gallery: %s versions, new-image limit %s", len(active), limit or "unlimited")
+        try:
+            while active:
+                if limit and self._quota_count() >= limit:
+                    break
+                if self.max_images and self.images_downloaded_count >= self.max_images:
+                    break
+                remaining = max(0, limit - self._quota_count()) if limit else None
+                # Small turns give every version a chance early in the run.
+                share = max(1, min(200, remaining // len(active))) if remaining is not None else None
+                for version_id in list(active):
+                    if limit and self._quota_count() >= limit:
+                        break
+                    if self.max_images and self.images_downloaded_count >= self.max_images:
+                        break
+                    state = states[version_id]
+                    params = dict(common_params)
+                    params.pop("modelId", None)
+                    params["modelVersionId"] = version_id
+                    new_limit = self._quota_count() + share if share is not None else None
+                    if limit and new_limit:
+                        new_limit = min(limit, new_limit)
+                    before = self.new_images_downloaded_count
+                    self.logger.info("Balanced version %s (%s), turn limit %s", version_id, state["name"], share or "unlimited")
+                    total += await self._run_model_version_gallery_download(
+                        self._image_api_url(**params), target_dir,
+                        {"_balanced": True, "_balance_resume": state["visited"],
+                         "_new_limit": new_limit, "_balance_state": state,
+                         "_page_budget": 3 if limit else None},
+                        context, version_id,
+                    )
+                    state["visited"] = True
+                    self.logger.info("Balanced version %s: %s new files this turn; exhausted=%s",
+                                     version_id, self.new_images_downloaded_count - before, state["exhausted"])
+                    if state["exhausted"]:
+                        active.remove(version_id)
+                # Unlimited runs traverse each version once.
+                if not limit:
+                    break
+        finally:
+            # Organize once after all turns, retaining the shared image-ID deduplication.
+            items = {str(item["id"]): item for state in states.values()
+                     for item in state["gallery_items"] if item.get("id")}
+            if items:
+                await self._organize_model_gallery(target_dir, list(items.values()), context)
+                await self._move_legacy_model_previews(target_dir)
+        return total
 
     # --- Deep Scan Methods (Bug #52) ---
     CAP_THRESHOLD: int = 49000  # If API returns this many items, we likely hit the 50K pagination cap
@@ -2297,11 +3244,13 @@ class CivitaiDownloader:
     async def _search_models_by_tag_page(self, url: str, client: httpx.AsyncClient) -> Optional[Dict[str, Any]]:
         """Helper: Fetches one page of model search results, with retries."""
         self.logger.debug(f"Fetching models page: {url}")
-        async with self.semaphore: response = await client.get(url, headers=_optional_api_headers())
+        response = await self.api_limiter.get(client, url, headers=_optional_api_headers())
         if 400 <= response.status_code < 500 and response.status_code not in RETRYABLE_STATUS_CODES:
             self.logger.error(f"Model search Client Error {response.status_code} for {url}"); self.failed_search_requests.append(url); return None
         response.raise_for_status()
         try: return response.json()
+        except ApiRateLimitPaused:
+            raise
         except json.JSONDecodeError as e: self.logger.error(f"JSON Decode Error model search {url}: {e}"); self.failed_search_requests.append(url); return None
 
     async def _search_models_by_tag(self, tag_query: str) -> List[Tuple[int, str, int, str]]:
@@ -2383,6 +3332,8 @@ class CivitaiDownloader:
                  else: # Fetch helper failed
                      self.logger.warning(f"Stopping model search pagination for '{tag_query}' due to fetch failure page {page_count}."); url = None; break
 
+             except ApiRateLimitPaused:
+                 raise
              except Exception as e: # Catch final exceptions from helper
                  self.logger.error(f"Error processing model search page {url} for '{tag_query}': {e}"); url = None; break
 
@@ -2391,7 +3342,7 @@ class CivitaiDownloader:
         return versions_found # Return whatever was found before limit/error/end
 
     # --- Main Execution Method ---
-    async def run(self) -> None:
+    async def run(self) -> bool:
         """
         Main entry point to run the downloader based on initialized configuration.
         Collects identifiers, initializes results, dispatches tasks, and handles finalization.
@@ -2521,6 +3472,11 @@ class CivitaiDownloader:
                              self.logger.debug(f"Queueing task for model ID: {model_id} ('{model_name}'), version ID: {version_id} ('{version_name}') under tag '{tag}'")
                              model_target_dir = os.path.join(tag_dir, f"model_{model_id}")
                              os.makedirs(model_target_dir, exist_ok=True) # Ensure model-specific dir exists
+                             self._write_model_info_txt(
+                                 model_target_dir,
+                                 model_id=model_id,
+                                 title=model_name,
+                             )
                              url = self._image_api_url(modelVersionId=version_id, nsfw="X") # Image API endpoint for model version
                              # Prepare info needed by download/processing steps
                              mode_info = {'tag_to_check': tag_to_check, 'disable_prompt_check': disable_prompt_check, 'current_tag': tag }
@@ -2536,12 +3492,14 @@ class CivitaiDownloader:
                                  stopped_early = False
                                  for task in tag_tasks:
                                      if ((self.max_images and self.images_downloaded_count >= self.max_images)
-                                             or (self.max_new_images and self.new_images_downloaded_count >= self.max_new_images)):
+                                             or (self.max_new_images and self._quota_count() >= self.max_new_images)):
                                          task.close()
                                          stopped_early = True
                                          continue
                                      try:
                                          results.append(await task)
+                                     except ApiRateLimitPaused:
+                                         raise
                                      except Exception as task_err:
                                          results.append(task_err)
                                  if stopped_early:
@@ -2553,6 +3511,8 @@ class CivitaiDownloader:
                              self.logger.info(f"Finished executing tag tasks for '{tag}'.")
                              # Check results for exceptions
                              for i, result in enumerate(results):
+                                 if isinstance(result, ApiRateLimitPaused):
+                                     raise result
                                  if isinstance(result, Exception):
                                      # Log details about the task that failed if possible
                                      # We might need more context passed back from _run_paginated_download
@@ -2571,6 +3531,8 @@ class CivitaiDownloader:
                          if self.run_results[result_key]['status'] == 'Processing Models': # Avoid overwriting Failed status
                             self.run_results[result_key]['status'] = 'Completed'
 
+                     except ApiRateLimitPaused:
+                         raise
                      except Exception as tag_proc_err: # Catch errors during the processing of a single tag (e.g., search failure)
                           self.logger.error(f"Error processing tag {tag}: {tag_proc_err}", exc_info=True)
                           if result_key in self.run_results: # Update status if entry exists
@@ -2621,6 +3583,7 @@ class CivitaiDownloader:
                              "sort": self.args.gallery_sort,
                              "period": self.args.gallery_period,
                              "type": "image",
+                             "withMeta": "true",
                          }
                          browsing_level = self._gallery_browsing_level()
                          if browsing_level is not None:
@@ -2642,10 +3605,12 @@ class CivitaiDownloader:
                              mode_info = {'tag_to_check': tag_to_check, 'disable_prompt_check': disable_prompt_check, 'current_tag': None}
                      if target_dir and idt == 'model':
                          os.makedirs(target_dir, exist_ok=True)
+                         await self._save_source_info(target_dir, ident, idt)
                          tasks.append(self._run_model_id_download(ident, target_dir, result_key))
                      elif target_dir and url:
                          os.makedirs(target_dir, exist_ok=True)
                          if idt == 'modelVersion':
+                             await self._save_source_info(target_dir, ident, idt)
                              tasks.append(self._run_model_version_gallery_download(url, target_dir, mode_info, result_key, int(ident)))
                          else:
                              tasks.append(self._run_paginated_download(url, target_dir, mode_info, parent_result_key=result_key))
@@ -2689,6 +3654,15 @@ class CivitaiDownloader:
                         # Bug #52: Run verification for users with known website counts
                         self._run_verification(username, ctx['result_key'])
 
+        except ApiRateLimitPaused as rate_err:
+            self.logger.warning(f"Run paused due to API rate limiting: {rate_err}")
+            print(f"\n--- API RATE LIMIT PAUSE ---")
+            print(f"{rate_err}")
+            print("----------------------------")
+            overall_success = False
+            for key, data in self.run_results.items():
+                if data.get('status') in ('Pending', 'Processing', 'Processing Models'):
+                    data.update({'status': 'Paused (Rate Limited)', 'reason': str(rate_err)})
         except ValueError as ve: # Catch explicit ValueErrors raised during setup
             self.logger.critical(f"Run setup error: {ve}", exc_info=False) # Log as critical, no need for full traceback
             print(f"\nSETUP ERROR: {ve}")
@@ -2764,6 +3738,9 @@ class CivitaiDownloader:
              run_status_msg = 'successfully' if overall_success and not failed_items else 'with errors'
              self.logger.info(f"Run finished {run_status_msg}.")
 
+        return (overall_success and not failed_items and not self.failed_urls
+                and not self.failed_search_requests
+                and not any("Fetch Error" in str(item.get("status", "")) for item in self.run_results.values()))
 
     # --- Input Gathering Methods ---
     def _get_usernames(self) -> List[str]:
@@ -3124,6 +4101,8 @@ class CivitaiDownloader:
             print("\nReasons for skipping/failing items across run:")
             sorted_reasons = sorted(self.skipped_reasons_summary.items(), key=lambda item: item[1], reverse=True)
             for reason, count in sorted_reasons: print(f"- {reason}: {count} times")
+            summary_line = ", ".join(f"{reason}={count}" for reason, count in sorted_reasons)
+            self.logger.info(f"Skip/Fail Reasons: {summary_line}")
 
         # Issue #8: Print image limit information
         if self.max_images or self.max_per_model:
@@ -3178,6 +4157,17 @@ class CivitaiDownloader:
 
         print("---------------------------------\n")
         self.logger.info(f"Run Stats Aggregated: Success={total_downloaded}, Skipped={total_skipped}, NoMeta={total_no_meta}, API Items={total_api_items}")
+        if total_no_meta and getattr(self.args, "gender_filter", "any") != "any":
+            self.logger.warning(
+                "Gender filtering uses prompt keywords. %s downloaded image(s) had no metadata "
+                "and could not be checked for gender.", total_no_meta
+            )
+        if getattr(self.args, "gui_progress", False):
+            _emit_gui_event(
+                "scan-summary", downloaded=self.new_images_downloaded_count,
+                api_items=total_api_items, skipped=total_skipped,
+                limit=self.max_new_images, reasons=self.skipped_reasons_summary,
+            )
 
     def _check_mismatched_arguments(self) -> None:
         """Logs warnings if CLI arguments conflict with the selected mode."""
@@ -3460,11 +4450,18 @@ if __name__ == "__main__":
     logger.info(f"Running in {'command-line' if is_cli else 'interactive'} mode.")
     try:
         downloader = CivitaiDownloader(cli_args)
-        asyncio.run(downloader.run())
-    except SystemExit: logger.warning("Exiting (SystemExit).") # More specific exit log
+        if cli_args.repair_downloads:
+            sys.exit(0 if asyncio.run(downloader.repair_downloads()) else 1)
+        success = asyncio.run(downloader.run())
+        if os.environ.get("CIVITAI_BATCH_EXIT_STATUS") and not success:
+            sys.exit(1)
+    except SystemExit:
+        raise
     except KeyboardInterrupt: logger.warning("Process interrupted by user (Ctrl+C)."); print("\nProcess interrupted.")
     except Exception as main_err:
         logger.critical(f"Unhandled exception at main level: {main_err}", exc_info=True)
         print(f"\n--- UNHANDLED CRITICAL ERROR ---\nError: {main_err}\nCheck log: {log_file_path}\n----------------------")
+        if cli_args.repair_downloads or os.environ.get("CIVITAI_BATCH_EXIT_STATUS"):
+            sys.exit(1)
     logger.info("Script finished.")
     print("\nDownload process complete.")
