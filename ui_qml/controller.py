@@ -187,6 +187,19 @@ class AppController(QObject):
         self._batch_primary_before = 0
 
         self._parse_url_now(trigger_lookup=False)
+        self._autosave_timer = QTimer(self)
+        self._autosave_timer.setSingleShot(True)
+        self._autosave_timer.setInterval(300)
+        self._autosave_timer.timeout.connect(self.saveSettings)
+        self.settingsChanged.connect(self._schedule_autosave)
+        self.urlStateChanged.connect(self._schedule_autosave)
+        app = QGuiApplication.instance()
+        if app is not None:
+            app.aboutToQuit.connect(self.saveSettings)
+
+    @Slot()
+    def _schedule_autosave(self) -> None:
+        self._autosave_timer.start()
 
     # ---- Properties ----
     @Property(QObject, constant=True)
@@ -241,6 +254,7 @@ class AppController(QObject):
             self._url = val
             self._parse_url_now(trigger_lookup=True)
             self.urlStateChanged.emit()
+            self._schedule_autosave()
 
     @Property(bool, notify=urlStateChanged)
     def urlValid(self) -> bool:
@@ -707,14 +721,27 @@ class AppController(QObject):
     # ---- Settings persistence ----
     @Slot(result=bool)
     def saveSettings(self) -> bool:
-        self._settings.update({
+        self._autosave_timer.stop()
+
+        def numeric(value: str, key: str, maximum: int | None = None) -> str:
+            # An empty editor means zero. Preserve the last valid value while
+            # an incomplete or out-of-range value is being edited.
+            try:
+                number = int(value.strip() or "0")
+                if number < 0 or (maximum is not None and number > maximum):
+                    raise ValueError
+                return str(number)
+            except ValueError:
+                return str(self._settings.get(key, "0"))
+
+        candidate = {**self._settings,
             "url": self._url.strip(),
             "output": self._output_dir.strip(),
             "batch_destination": self._batch_destination,
             "batch_source": self._batch_source_dir,
             "quality": self._quality,
             "workers": self._workers,
-            "image_limit": self._image_limit,
+            "image_limit": numeric(self._image_limit, "image_limit", 100000),
             "sort": self._sort,
             "period": self._period,
             "version_distribution": VERSION_DIST_VALUES.get(self._version_distribution, "combined"),
@@ -726,9 +753,9 @@ class AppController(QObject):
             "orientation": self._orientation,
             "gender": self._gender,
             "strict_gender": self._strict_gender,
-            "min_width": self._min_width.strip(),
-            "min_height": self._min_height.strip(),
-            "min_reactions": self._min_reactions.strip(),
+            "min_width": numeric(self._min_width, "min_width"),
+            "min_height": numeric(self._min_height, "min_height"),
+            "min_reactions": numeric(self._min_reactions, "min_reactions"),
             "require_meta": self._require_meta,
             "save_meta": self._save_meta,
             "create_zip": self._create_zip,
@@ -738,9 +765,9 @@ class AppController(QObject):
             "skip_author_blacklist": self._skip_author_blacklist,
             "dark_mode": self._dark_mode,
             "animations_enabled": self._animations_enabled,
-        })
+        }
         try:
-            self._settings = save_settings(self._settings_path, self._settings)
+            self._settings = save_settings(self._settings_path, candidate)
             return True
         except (OSError, ValueError, TypeError) as exc:
             self.toastRequested.emit(f"Ошибка сохранения настроек: {exc}", "error")
@@ -752,9 +779,8 @@ class AppController(QObject):
     @Slot(str)
     def saveWindowGeometry(self, geom: str) -> None:
         if re.fullmatch(r"\d{3,4}x\d{3,4}(?:[+-]\d+[+-]\d+)?", geom.strip()):
-            self._settings["window_geometry"] = geom.strip()
             try:
-                self._settings = save_settings(self._settings_path, self._settings)
+                self._settings = save_settings(self._settings_path, {**self._settings, "window_geometry": geom.strip()})
             except (OSError, ValueError, TypeError):
                 pass
 
