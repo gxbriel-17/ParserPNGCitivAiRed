@@ -4,9 +4,14 @@ import QtQuick.Controls.Basic
 import ".."
 import "../components"
 
-ColumnLayout {
+ScrollView {
     id: page
-    spacing: Theme.sp16
+    clip: true
+    contentWidth: availableWidth
+
+    ColumnLayout {
+        width: page.availableWidth
+        spacing: Theme.sp16
 
     RowLayout {
         Layout.fillWidth: true
@@ -35,6 +40,8 @@ ColumnLayout {
             onClicked: controller.startBatch(false)
         }
     }
+
+    QuickFilters { Layout.fillWidth: true }
 
     // Step 1: Folders & Links
     AppCard {
@@ -133,7 +140,8 @@ ColumnLayout {
     // Step 2: Queue
     AppCard {
         Layout.fillWidth: true
-        Layout.fillHeight: true
+        Layout.minimumHeight: 280
+        Layout.preferredHeight: 380
 
         RowLayout {
             Layout.fillWidth: true
@@ -236,5 +244,6 @@ ColumnLayout {
                 }
             }
         }
+    }
     }
 }
