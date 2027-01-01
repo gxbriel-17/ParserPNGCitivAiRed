@@ -673,6 +673,10 @@ class AppController(QObject):
         return self._primary_limit
 
     @Property(int, notify=runStateChanged)
+    def carouselExtraCount(self) -> int:
+        return max(0, self._downloaded_count - self._primary_count)
+
+    @Property(int, notify=runStateChanged)
     def batchDone(self) -> int:
         return self._batch_pos if self._run_mode == "batch" else 0
 
@@ -1040,7 +1044,7 @@ class AppController(QObject):
             return
         self.saveSettings()
         folder_name = self._folder_name_for_job(job)
-        args = ["-u", str(DOWNLOADER), *build_downloader_args(job, folder_name=folder_name)]
+        args = ["-u", str(DOWNLOADER), *build_downloader_args(job, folder_name=folder_name), "--separate_carousel_quota"]
         if job.filter_policy.skip_prompt_blacklist:
             flat_path = self._settings_path.parent / "prompt_blocklist_active.json"
             self.promptModel._persist()
@@ -1161,7 +1165,7 @@ class AppController(QObject):
             self._status_text = item.url
             self.runStateChanged.emit()
 
-            args = ["-u", str(DOWNLOADER), *build_downloader_args(job, folder_name=folder.name), "--separate_carousel_quota"]
+            args = ["-u", str(DOWNLOADER), *build_downloader_args(job, folder_name=folder.name)]
             if job.filter_policy.skip_prompt_blacklist:
                 flat_path = self._settings_path.parent / "prompt_blocklist_active.json"
                 self.promptModel._persist()
@@ -1284,12 +1288,14 @@ class AppController(QObject):
             if etype in ("download-count", "primary-count", "page-progress", "stage-progress", "repair-folder", "repair-prepare", "repair-index", "scan-summary"):
                 if etype == "download-count":
                     self._downloaded_count = int(event.get("count", self._downloaded_count))
-                    if self._run_mode != "batch" and self._primary_limit:
-                        self._progress_value = min(self._primary_limit, self._downloaded_count)
+                    if self._run_mode == "single" and self._primary_limit:
+                        self._progress_value = min(self._primary_limit, self._primary_count)
                     if not self._stage_total:
                         self._stage_name = "Загрузка изображений"
                 elif etype == "primary-count":
                     self._primary_count = int(event.get("count", 0))
+                    if self._run_mode == "single" and self._primary_limit:
+                        self._progress_value = min(self._primary_limit, self._primary_count)
                     if self._stage_name == "Аудит локальных постов":
                         self._stage_name = "Загрузка изображений"
                         self._stage_done = self._stage_total = 0
@@ -1305,7 +1311,7 @@ class AppController(QObject):
                     self._stage_name = "Сканирование галереи"
                     self._stage_done = self._stage_total = 0
                     if self._run_mode == "single" and self._primary_limit:
-                        self._progress_value = min(self._primary_limit, self._downloaded_count)
+                        self._progress_value = min(self._primary_limit, self._primary_count)
                 elif etype == "stage-progress":
                     self._stage_name = {"carousels": "Проверка каруселей", "audit": "Аудит локальных постов", "organize": "Организация файлов"}.get(event.get("stage"), "Обработка")
                     self._stage_done = int(event.get("done", 0))
@@ -1330,10 +1336,17 @@ class AppController(QObject):
                 if etype == "stage-progress" and self._stage_total:
                     self._status_text = f"{self._stage_name}: {self._stage_done} из {self._stage_total}"
                 else:
-                    self._status_text = f"Страница {self._page_count or 1} · скачано {self._downloaded_count}, пропущено {self._skipped_count}"
-                if self._primary_limit and self._downloaded_count >= 5 and self._run_mode == "single":
-                    remaining = max(0, self._primary_limit - self._downloaded_count)
-                    self._eta_text = f"~{_format_eta(remaining * (time.monotonic() - self._run_started_at) / self._downloaded_count)}" if remaining else ""
+                    carousel_extra = max(0, self._downloaded_count - self._primary_count) if self._primary_count else 0
+                    quota_str = (
+                        f"Основные {self._primary_count}/{self._primary_limit}"
+                        if self._primary_limit and self._primary_count
+                        else f"Скачано {self._downloaded_count}"
+                    )
+                    extra_str = f" · Докачка каруселей +{carousel_extra}" if carousel_extra else ""
+                    self._status_text = f"Страница {self._page_count or 1} · {quota_str}{extra_str} · пропущено {self._skipped_count}"
+                if self._primary_limit and self._primary_count >= 5 and self._run_mode == "single":
+                    remaining = max(0, self._primary_limit - self._primary_count)
+                    self._eta_text = f"~{_format_eta(remaining * (time.monotonic() - self._run_started_at) / self._primary_count)}" if remaining else ""
                 self.runStateChanged.emit()
             elif etype == "run-progress":
                 self._downloaded_count = int(event.get("downloaded", self._downloaded_count))

@@ -1120,7 +1120,6 @@ class CivitaiGui:
                 (folder / "civitai_link.url").write_text(f"[InternetShortcut]\nURL={url}\n", encoding="utf-8")
                 _write_model_info_file(folder, url, model_id=model_id)
                 args = build_downloader_args(current, folder_name=folder.name)
-                args.append("--separate_carousel_quota")
                 if complete_existing_only:
                     args.append("--complete_existing_only")
                 if job.filter_policy.skip_prompt_blacklist:
@@ -1386,7 +1385,7 @@ class CivitaiGui:
         if job.image_limit:
             self.status_var.set(f"Лимит: до {job.image_limit} новых изображений за этот запуск.")
         effective_job = replace(job, target_dir=str(image_folder), redownload=redownload)
-        args = build_downloader_args(effective_job, folder_name=safe_url_name)
+        args = build_downloader_args(effective_job, folder_name=safe_url_name) + ["--separate_carousel_quota"]
         policy = effective_job.filter_policy
         if policy.skip_prompt_blacklist:
             args += ["--prompt_blocklist_file", str(self._prepare_prompt_blocklist())]
