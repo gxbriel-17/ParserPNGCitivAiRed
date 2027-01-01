@@ -312,6 +312,7 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--separate_carousel_quota", action="store_true",
                         help="Count carousel completion frames separately from the new-image quota.")
     parser.add_argument("--verify_existing_posts", action="store_true", help="Check previously downloaded posts for missing frames.")
+    parser.add_argument("--complete_existing_only", action="store_true", help="Verify existing posts without scanning for new primary images.")
     parser.add_argument("--repair_downloads", action="store_true", help="Repair indexed posts under output_dir without scanning model galleries.")
     parser.add_argument("--gui_progress", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--max_per_model", type=int, default=None, help="Maximum images per model during tag searches (default: unlimited).")
@@ -319,6 +320,11 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--videos_only", action='store_true', help="Skip images, download video files only.")
     parser.add_argument("--deep_scan", action='store_true', help="Enable deep scan for users exceeding the 50K API pagination cap. Uses bi-directional pagination and per-model-version queries to retrieve all images.")
     args = parser.parse_args()
+    if args.complete_existing_only:
+        args.verify_existing_posts = True
+        args.redownload = 2
+        args.max_new_images = None
+        args.max_images = None
     if args.repair_downloads:
         args.mode = 2
         args.model_id = "0"
@@ -2948,6 +2954,8 @@ class CivitaiDownloader:
         audit_count = 0
         if model_version_id is not None and not (mode_specific_info or {}).get("_balanced"):
             audit_count = await self._verify_local_gallery_posts(target_dir, parent_result_key)
+            if getattr(self.args, "complete_existing_only", False):
+                return audit_count
             if audit_count and self.max_new_images and self._quota_count() >= self.max_new_images:
                 self._mark_gallery_limit_reached(parent_result_key)
                 return audit_count
@@ -3074,6 +3082,8 @@ class CivitaiDownloader:
                 raise ValueError("Gallery tag filters must be numeric Civitai tag IDs.")
             params["tags"] = ",".join(tag_ids)
         audit_count = await self._verify_local_gallery_posts(target_dir, parent_result_key)
+        if getattr(self.args, "complete_existing_only", False):
+            return audit_count
         if audit_count and self.max_new_images and self._quota_count() >= self.max_new_images:
             self._mark_gallery_limit_reached(parent_result_key)
             return audit_count

@@ -176,7 +176,7 @@ document.getElementById('download').addEventListener('click', async () => {
     const token = await getToken();
     let result = await chrome.runtime.sendMessage({ type: 'scan-state', target: currentTarget });
     if (!result?.ok) throw new Error(result?.error || 'Не удалось прочитать прогресс.');
-    if (!result.state?.done) {
+    if (!result.state?.done || result.state.verificationVersion !== 2) {
       result = await chrome.runtime.sendMessage({ type: 'start-scan', target: currentTarget });
       if (!result?.ok) throw new Error(result?.error || 'Не удалось продолжить сбор.');
       status.textContent = `Список собирается в фоне: ${result.state?.count || 0} изображений. Вернитесь после завершения.`;

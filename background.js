@@ -355,6 +355,10 @@ async function runScan(scope) {
     const state = await getState(scope);
     await setState(scope, { ...state, running: false, error: error.message || String(error) });
     await chrome.alarms.clear(alarmName(scope));
+    const pause = (await chrome.storage.local.get('apiPauseUntil')).apiPauseUntil || 0;
+    if (pause > Date.now()) {
+      await chrome.alarms.create(alarmName(scope), { when: pause });
+    }
   } finally {
     activeScans.delete(scope);
   }
@@ -528,11 +532,16 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     const scope = scopeFor(target);
     if (message.type === 'start-scan') {
       let state = await getState(scope);
-      if (!state) state = { target, nextPage: firstPage(target), lastPageUrl: null, pagesSeen: [], page: 0, count: 0, done: false, running: false, error: null };
+      if (state && state.verificationVersion !== 2) {
+        scanGenerations.set(scope, (scanGenerations.get(scope) || 0) + 1);
+        await clearImages(scope);
+        state = null;
+      }
+      if (!state) state = { verificationVersion: 2, target, nextPage: firstPage(target), lastPageUrl: null, pagesSeen: [], page: 0, count: 0, done: false, running: false, error: null };
       if (state.done && message.force) {
         scanGenerations.set(scope, (scanGenerations.get(scope) || 0) + 1);
         await clearImages(scope);
-        state = { target, nextPage: firstPage(target), lastPageUrl: null, pagesSeen: [], page: 0, count: 0, done: false, running: false, error: null };
+        state = { verificationVersion: 2, target, nextPage: firstPage(target), lastPageUrl: null, pagesSeen: [], page: 0, count: 0, done: false, running: false, error: null };
       }
       if (!state.done) {
         await setState(scope, { ...state, running: true, error: null });

@@ -828,15 +828,17 @@ class CivitaiGui:
                     manifest["completed"].pop(key, None)
                     primary_before = 0
                 remaining = max(0, job.image_limit - primary_before) if job.image_limit else 0
-                if job.image_limit and remaining == 0:
-                    primary_before = 0
-                    remaining = job.image_limit
+                complete_existing_only = bool(job.image_limit and remaining == 0)
+                if complete_existing_only:
+                    self.events.put(("log", f"Модель {model_id}: лимит достигнут, проверяю только начатые карусели."))
                 current = replace(current, image_limit=remaining)
                 folder.mkdir(parents=True, exist_ok=True)
                 (folder / "civitai_link.url").write_text(f"[InternetShortcut]\nURL={url}\n", encoding="utf-8")
                 _write_model_info_file(folder, url, model_id=model_id)
                 args = build_downloader_args(current, folder_name=folder.name)
                 args.append("--separate_carousel_quota")
+                if complete_existing_only:
+                    args.append("--complete_existing_only")
                 if job.filter_policy.skip_prompt_blacklist:
                     args += ["--prompt_blocklist_file", str(flat_path)]
                 self.events.put(("batch-status", number, len(plan), model_id, existing))

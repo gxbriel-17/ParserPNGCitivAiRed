@@ -151,6 +151,22 @@ def make_downloader(output_dir: str, **extra_args) -> engine.CivitaiDownloader:
 
 
 class BalancedVersionIntegrationTests(unittest.TestCase):
+    def test_complete_existing_only_never_starts_primary_scan(self):
+        async def run(directory):
+            dl = make_downloader(directory, mode=2, model_id="99", complete_existing_only=True)
+            dl._verify_local_gallery_posts = AsyncMock(return_value=3)
+            dl._run_balanced_model_download = AsyncMock()
+            dl._run_model_version_gallery_download = AsyncMock()
+            try:
+                self.assertEqual(await dl._run_model_id_download("99", directory, "model:99"), 3)
+                dl._run_balanced_model_download.assert_not_awaited()
+                dl._run_model_version_gallery_download.assert_not_awaited()
+            finally:
+                dl.db_conn.close()
+                dl.db_conn = None
+        with tempfile.TemporaryDirectory() as directory:
+            asyncio.run(run(directory))
+
     def test_separate_carousel_quota_counts_only_primary_downloads(self):
         async def run(directory):
             dl = make_downloader(directory, mode=2, separate_carousel_quota=True)
