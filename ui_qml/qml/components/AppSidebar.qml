@@ -1,0 +1,90 @@
+import QtQuick
+import QtQuick.Layouts
+import ".."
+
+Rectangle {
+    id: sidebar
+    property int currentIndex: 0
+    property bool compact: false
+    property var items: []
+    signal navigate(int index)
+
+    color: Theme.surface
+    border.width: 1
+    border.color: Theme.border
+    implicitWidth: compact ? 68 : 232
+
+    Behavior on implicitWidth { NumberAnimation { duration: Theme.animNormal; easing.type: Easing.OutCubic } }
+    Behavior on color { ColorAnimation { duration: Theme.animNormal } }
+
+    ColumnLayout {
+        anchors.fill: parent
+        anchors.margins: Theme.sp12
+        spacing: Theme.sp4
+
+        Item {
+            Layout.fillWidth: true
+            implicitHeight: 42
+            RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: Theme.sp8
+                spacing: Theme.sp8
+                Rectangle {
+                    width: 28
+                    height: 28
+                    radius: Theme.r8
+                    color: Theme.accent
+                    Text {
+                        anchors.centerIn: parent
+                        text: "C"
+                        color: "#FFFFFF"
+                        font.family: Theme.fontFamily
+                        font.pixelSize: 14
+                        font.bold: true
+                    }
+                }
+                Text {
+                    visible: !sidebar.compact
+                    text: "Civitai Parser"
+                    font.family: Theme.fontFamily
+                    font.pixelSize: 15
+                    font.weight: Font.DemiBold
+                    color: Theme.textPrimary
+                    Layout.fillWidth: true
+                    elide: Text.ElideRight
+                }
+            }
+        }
+
+        Rectangle {
+            Layout.fillWidth: true
+            height: 1
+            color: Theme.border
+            Layout.bottomMargin: Theme.sp4
+        }
+
+        Repeater {
+            model: sidebar.items
+            delegate: AppNavItem {
+                label: modelData.label
+                iconGlyph: modelData.icon
+                badge: modelData.badge || ""
+                compact: sidebar.compact
+                active: sidebar.currentIndex === index
+                onClicked: sidebar.navigate(index)
+            }
+        }
+
+        Item { Layout.fillHeight: true }
+
+        Text {
+            visible: !sidebar.compact
+            text: "Qt Quick · Core CLI"
+            font.family: Theme.fontFamily
+            font.pixelSize: 11
+            color: Theme.textSecondary
+            Layout.leftMargin: Theme.sp8
+            Layout.bottomMargin: Theme.sp4
+        }
+    }
+}

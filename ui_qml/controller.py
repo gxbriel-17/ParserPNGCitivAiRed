@@ -1,0 +1,1188 @@
+"""Python Controller bridging PySide6/QML UI with existing Core & QProcess engine."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+import weakref
+from datetime import datetime
+from pathlib import Path
+
+from PySide6.QtCore import (
+    Property,
+    QObject,
+    QProcess,
+    QProcessEnvironment,
+    QTimer,
+    Signal,
+    Slot,
+)
+from PySide6.QtGui import QGuiApplication
+from PySide6.QtWidgets import QFileDialog
+
+from core.batch_download import (
+    batch_folder,
+    batch_record_valid,
+    discover_urls,
+    image_snapshot,
+    load_manifest,
+    quarantine_corrupt_manifest,
+    save_manifest,
+)
+from core.civitai_url import parse_civitai_model_url
+from core.contracts import FilterPolicy, JobSpec
+from core.downloader_args import build_downloader_args
+from core.http_security import CivitaiApiRedirectHandler
+from core.settings_store import load_settings, save_settings
+from ui_qml.models import (
+    AuthorBlacklistModel,
+    BatchQueueModel,
+    HistoryListModel,
+    LogListModel,
+    PromptCategoryModel,
+)
+
+APP_DIR = Path(__file__).resolve().parent.parent
+REPO_DIR = APP_DIR / "CivitAI_Image_grabber_upstream"
+DOWNLOADER = REPO_DIR / "civit_image_downloader.py"
+ZIPPER = APP_DIR / "zip_downloads.py"
+LEGACY_SETTINGS = APP_DIR / "civitai_gui_settings.json"
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".avif", ".gif"}
+
+QUALITY_UI_TO_CORE = {"Оригинал (HD)": "original", "Быстрее (SD)": "sd"}
+ORIENTATION_UI_TO_CORE = {"Любая": "any", "Портрет": "portrait", "Альбом": "landscape", "Квадрат": "square"}
+GENDER_UI_TO_CORE = {"Любой": "any", "Только девушки": "female_only", "Только парни": "male_only"}
+VERSION_DIST_LABELS = {"combined": "Общая галерея", "balanced": "Равномерно по версиям"}
+VERSION_DIST_VALUES = {v: k for k, v in VERSION_DIST_LABELS.items()}
+
+
+def resolve_settings_path() -> Path:
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if not local_app_data:
+        return APP_DIR / "civitai_gui_settings.json"
+    return Path(local_app_data) / "ParserPNGCitivAiRed" / "civitai_gui_settings.json"
+
+
+def _format_eta(seconds: float) -> str:
+    sec = max(0, round(seconds))
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+class AppController(QObject):
+    settingsChanged = Signal()
+    urlStateChanged = Signal()
+    modelTitleFetched = Signal(str, str)  # key, title
+    runStateChanged = Signal()
+    toastRequested = Signal(str, str)  # message, level
+
+    def __init__(self, settings_path: Path | None = None, parent=None) -> None:
+        super().__init__(parent)
+        self._settings_path = settings_path or resolve_settings_path()
+        legacy = LEGACY_SETTINGS if self._settings_path != LEGACY_SETTINGS else None
+        self._settings = load_settings(self._settings_path, legacy)
+
+        # Sub-models exposed to QML
+        cfg_dir = self._settings_path.parent
+        self._log_model = LogListModel(self)
+        self._batch_model = BatchQueueModel(self)
+        self._prompt_model = PromptCategoryModel(
+            cfg_dir / "prompt_blocklist_categories.json",
+            cfg_dir / "prompt_blocklist_active.json",
+            self,
+        )
+        self._author_model = AuthorBlacklistModel(
+            cfg_dir / "author_blocklist.json",
+            REPO_DIR / "author_blocklist.json",
+            self,
+        )
+        self._history_model = HistoryListModel(cfg_dir / "run_history.json", self)
+
+        # UI / Job state
+        self._url = str(self._settings.get("url", ""))
+        self._output_dir = str(self._settings.get("output", str(APP_DIR / "downloads")))
+        self._api_key = ""
+        self._quality = str(self._settings.get("quality", "Оригинал (HD)"))
+        self._workers = int(self._settings.get("workers", 5))
+        self._image_limit = str(self._settings.get("image_limit", "0"))
+        self._sort = str(self._settings.get("sort", "Most Reactions"))
+        self._period = str(self._settings.get("period", "AllTime"))
+        self._version_distribution = VERSION_DIST_LABELS.get(
+            str(self._settings.get("version_distribution", "combined")),
+            "Общая галерея",
+        )
+        self._base_models = str(self._settings.get("base_models", ""))
+        self._username = str(self._settings.get("username", ""))
+        self._tag_ids = str(self._settings.get("tag_ids", ""))
+        levels = self._settings.get("browsing_levels", [1, 2, 4, 8, 16])
+        self._browsing_levels = {int(x) for x in levels} if isinstance(levels, list) else {1, 2, 4, 8, 16}
+
+        self._redownload = False
+        self._restart_scan = False
+        self._verify_existing_posts = bool(self._settings.get("verify_existing_posts", False))
+        self._save_meta = bool(self._settings.get("save_meta", False))
+        self._create_zip = bool(self._settings.get("create_zip", False))
+
+        self._orientation = str(self._settings.get("orientation", "Любая"))
+        self._gender = str(self._settings.get("gender", "Любой"))
+        self._strict_gender = bool(self._settings.get("strict_gender", False))
+        self._min_width = str(self._settings.get("min_width", "0"))
+        self._min_height = str(self._settings.get("min_height", "0"))
+        self._min_reactions = str(self._settings.get("min_reactions", "0"))
+        self._require_meta = bool(self._settings.get("require_meta", False))
+        self._include_words = str(self._settings.get("include_words", ""))
+        self._exclude_words = str(self._settings.get("exclude_words", ""))
+        self._skip_prompt_blacklist = bool(self._settings.get("skip_buzz", True))
+        self._skip_author_blacklist = bool(self._settings.get("skip_author_blacklist", True))
+
+        self._dark_mode = bool(self._settings.get("dark_mode", False))
+        self._animations_enabled = bool(self._settings.get("animations_enabled", True))
+
+        # URL parsed state
+        self._url_valid = False
+        self._detected_model_id = ""
+        self._detected_version_id = ""
+        self._model_title = ""
+        self._resolved_titles: dict[tuple[str, str], str] = {}
+        self._lookup_seq = 0
+        self.modelTitleFetched.connect(self._on_model_title_fetched)
+
+        # Runtime process state
+        self._process: QProcess | None = None
+        self._stdout_buf = ""
+        self._running = False
+        self._cancel_requested = False
+        self._current_operation = "Ожидание"
+        self._status_text = "Вставьте ссылку на модель Civitai для начала."
+        self._progress_value = 0.0
+        self._progress_max = 100.0
+        self._progress_indeterminate = False
+        self._downloaded_count = 0
+        self._skipped_count = 0
+        self._error_count = 0
+        self._api_items_count = 0
+        self._eta_text = ""
+        self._run_started_at = 0.0
+        self._run_mode = ""  # "single" | "repair" | "batch" | "zip"
+        self._pending_zip_args: list[str] | None = None
+        self._current_run_meta: dict = {}
+
+        # Batch execution state
+        self._batch_dest: Path | None = None
+        self._batch_manifest: dict | None = None
+        self._batch_indices: list[int] = []
+        self._batch_pos = 0
+        self._batch_job: JobSpec | None = None
+        self._batch_active_row = -1
+        self._batch_active_folder: Path | None = None
+        self._batch_active_key = ""
+        self._batch_primary_before = 0
+
+        self._parse_url_now(trigger_lookup=False)
+
+    # ---- Properties ----
+    @Property(QObject, constant=True)
+    def logModel(self) -> LogListModel:
+        return self._log_model
+
+    @Property(QObject, constant=True)
+    def batchModel(self) -> BatchQueueModel:
+        return self._batch_model
+
+    @Property(QObject, constant=True)
+    def promptModel(self) -> PromptCategoryModel:
+        return self._prompt_model
+
+    @Property(QObject, constant=True)
+    def authorModel(self) -> AuthorBlacklistModel:
+        return self._author_model
+
+    @Property(QObject, constant=True)
+    def historyModel(self) -> HistoryListModel:
+        return self._history_model
+
+    @Property(bool, notify=settingsChanged)
+    def darkMode(self) -> bool:
+        return self._dark_mode
+
+    @darkMode.setter
+    def darkMode(self, val: bool) -> None:
+        if self._dark_mode != bool(val):
+            self._dark_mode = bool(val)
+            self.settingsChanged.emit()
+            self.saveSettings()
+
+    @Property(bool, notify=settingsChanged)
+    def animationsEnabled(self) -> bool:
+        return self._animations_enabled
+
+    @animationsEnabled.setter
+    def animationsEnabled(self, val: bool) -> None:
+        if self._animations_enabled != bool(val):
+            self._animations_enabled = bool(val)
+            self.settingsChanged.emit()
+            self.saveSettings()
+
+    @Property(str, notify=urlStateChanged)
+    def url(self) -> str:
+        return self._url
+
+    @url.setter
+    def url(self, val: str) -> None:
+        if self._url != val:
+            self._url = val
+            self._parse_url_now(trigger_lookup=True)
+            self.urlStateChanged.emit()
+
+    @Property(bool, notify=urlStateChanged)
+    def urlValid(self) -> bool:
+        return self._url_valid
+
+    @Property(str, notify=urlStateChanged)
+    def detectedModelId(self) -> str:
+        return self._detected_model_id
+
+    @Property(str, notify=urlStateChanged)
+    def detectedVersionId(self) -> str:
+        return self._detected_version_id
+
+    @Property(str, notify=urlStateChanged)
+    def modelTitle(self) -> str:
+        return self._model_title
+
+    @Property(str, notify=settingsChanged)
+    def outputDir(self) -> str:
+        return self._output_dir
+
+    @outputDir.setter
+    def outputDir(self, val: str) -> None:
+        if self._output_dir != val:
+            self._output_dir = val
+            self.settingsChanged.emit()
+
+    @Property(str, notify=settingsChanged)
+    def apiKey(self) -> str:
+        return self._api_key
+
+    @apiKey.setter
+    def apiKey(self, val: str) -> None:
+        if self._api_key != val:
+            self._api_key = val
+            self.settingsChanged.emit()
+
+    @Property(bool, notify=settingsChanged)
+    def hasApiKey(self) -> bool:
+        return bool(self._api_key.strip())
+
+    @Property(str, notify=settingsChanged)
+    def quality(self) -> str:
+        return self._quality
+
+    @quality.setter
+    def quality(self, val: str) -> None:
+        if self._quality != val:
+            self._quality = val
+            self.settingsChanged.emit()
+
+    @Property(int, notify=settingsChanged)
+    def workers(self) -> int:
+        return self._workers
+
+    @workers.setter
+    def workers(self, val: int) -> None:
+        v = max(1, min(16, int(val)))
+        if self._workers != v:
+            self._workers = v
+            self.settingsChanged.emit()
+
+    @Property(str, notify=settingsChanged)
+    def imageLimit(self) -> str:
+        return self._image_limit
+
+    @imageLimit.setter
+    def imageLimit(self, val: str) -> None:
+        if self._image_limit != val:
+            self._image_limit = val
+            self.settingsChanged.emit()
+
+    @Property(str, notify=settingsChanged)
+    def sort(self) -> str:
+        return self._sort
+
+    @sort.setter
+    def sort(self, val: str) -> None:
+        if self._sort != val:
+            self._sort = val
+            self.settingsChanged.emit()
+
+    @Property(str, notify=settingsChanged)
+    def period(self) -> str:
+        return self._period
+
+    @period.setter
+    def period(self, val: str) -> None:
+        if self._period != val:
+            self._period = val
+            self.settingsChanged.emit()
+
+    @Property(str, notify=settingsChanged)
+    def versionDistribution(self) -> str:
+        return self._version_distribution
+
+    @versionDistribution.setter
+    def versionDistribution(self, val: str) -> None:
+        if self._version_distribution != val:
+            self._version_distribution = val
+            self.settingsChanged.emit()
+
+    @Property(str, notify=settingsChanged)
+    def baseModels(self) -> str:
+        return self._base_models
+
+    @baseModels.setter
+    def baseModels(self, val: str) -> None:
+        if self._base_models != val:
+            self._base_models = val
+            self.settingsChanged.emit()
+
+    @Property(str, notify=settingsChanged)
+    def username(self) -> str:
+        return self._username
+
+    @username.setter
+    def username(self, val: str) -> None:
+        if self._username != val:
+            self._username = val
+            self.settingsChanged.emit()
+
+    @Property(str, notify=settingsChanged)
+    def tagIds(self) -> str:
+        return self._tag_ids
+
+    @tagIds.setter
+    def tagIds(self, val: str) -> None:
+        if self._tag_ids != val:
+            self._tag_ids = val
+            self.settingsChanged.emit()
+
+    @Property(bool, notify=settingsChanged)
+    def redownload(self) -> bool:
+        return self._redownload
+
+    @redownload.setter
+    def redownload(self, val: bool) -> None:
+        if self._redownload != bool(val):
+            self._redownload = bool(val)
+            self.settingsChanged.emit()
+
+    @Property(bool, notify=settingsChanged)
+    def restartScan(self) -> bool:
+        return self._restart_scan
+
+    @restartScan.setter
+    def restartScan(self, val: bool) -> None:
+        if self._restart_scan != bool(val):
+            self._restart_scan = bool(val)
+            self.settingsChanged.emit()
+
+    @Property(bool, notify=settingsChanged)
+    def verifyExistingPosts(self) -> bool:
+        return self._verify_existing_posts
+
+    @verifyExistingPosts.setter
+    def verifyExistingPosts(self, val: bool) -> None:
+        if self._verify_existing_posts != bool(val):
+            self._verify_existing_posts = bool(val)
+            self.settingsChanged.emit()
+
+    @Property(bool, notify=settingsChanged)
+    def saveMeta(self) -> bool:
+        return self._save_meta
+
+    @saveMeta.setter
+    def saveMeta(self, val: bool) -> None:
+        if self._save_meta != bool(val):
+            self._save_meta = bool(val)
+            self.settingsChanged.emit()
+
+    @Property(bool, notify=settingsChanged)
+    def createZip(self) -> bool:
+        return self._create_zip
+
+    @createZip.setter
+    def createZip(self, val: bool) -> None:
+        if self._create_zip != bool(val):
+            self._create_zip = bool(val)
+            self.settingsChanged.emit()
+
+    @Property(str, notify=settingsChanged)
+    def orientation(self) -> str:
+        return self._orientation
+
+    @orientation.setter
+    def orientation(self, val: str) -> None:
+        if self._orientation != val:
+            self._orientation = val
+            self.settingsChanged.emit()
+
+    @Property(str, notify=settingsChanged)
+    def gender(self) -> str:
+        return self._gender
+
+    @gender.setter
+    def gender(self, val: str) -> None:
+        if self._gender != val:
+            self._gender = val
+            self.settingsChanged.emit()
+
+    @Property(bool, notify=settingsChanged)
+    def strictGender(self) -> bool:
+        return self._strict_gender
+
+    @strictGender.setter
+    def strictGender(self, val: bool) -> None:
+        if self._strict_gender != bool(val):
+            self._strict_gender = bool(val)
+            self.settingsChanged.emit()
+
+    @Property(str, notify=settingsChanged)
+    def minWidth(self) -> str:
+        return self._min_width
+
+    @minWidth.setter
+    def minWidth(self, val: str) -> None:
+        if self._min_width != val:
+            self._min_width = val
+            self.settingsChanged.emit()
+
+    @Property(str, notify=settingsChanged)
+    def minHeight(self) -> str:
+        return self._min_height
+
+    @minHeight.setter
+    def minHeight(self, val: str) -> None:
+        if self._min_height != val:
+            self._min_height = val
+            self.settingsChanged.emit()
+
+    @Property(str, notify=settingsChanged)
+    def minReactions(self) -> str:
+        return self._min_reactions
+
+    @minReactions.setter
+    def minReactions(self, val: str) -> None:
+        if self._min_reactions != val:
+            self._min_reactions = val
+            self.settingsChanged.emit()
+
+    @Property(bool, notify=settingsChanged)
+    def requireMeta(self) -> bool:
+        return self._require_meta
+
+    @requireMeta.setter
+    def requireMeta(self, val: bool) -> None:
+        if self._require_meta != bool(val):
+            self._require_meta = bool(val)
+            self.settingsChanged.emit()
+
+    @Property(str, notify=settingsChanged)
+    def includeWords(self) -> str:
+        return self._include_words
+
+    @includeWords.setter
+    def includeWords(self, val: str) -> None:
+        if self._include_words != val:
+            self._include_words = val
+            self.settingsChanged.emit()
+
+    @Property(str, notify=settingsChanged)
+    def excludeWords(self) -> str:
+        return self._exclude_words
+
+    @excludeWords.setter
+    def excludeWords(self, val: str) -> None:
+        if self._exclude_words != val:
+            self._exclude_words = val
+            self.settingsChanged.emit()
+
+    @Property(bool, notify=settingsChanged)
+    def skipPromptBlacklist(self) -> bool:
+        return self._skip_prompt_blacklist
+
+    @skipPromptBlacklist.setter
+    def skipPromptBlacklist(self, val: bool) -> None:
+        if self._skip_prompt_blacklist != bool(val):
+            self._skip_prompt_blacklist = bool(val)
+            self.settingsChanged.emit()
+
+    @Property(bool, notify=settingsChanged)
+    def skipAuthorBlacklist(self) -> bool:
+        return self._skip_author_blacklist
+
+    @skipAuthorBlacklist.setter
+    def skipAuthorBlacklist(self, val: bool) -> None:
+        if self._skip_author_blacklist != bool(val):
+            self._skip_author_blacklist = bool(val)
+            self.settingsChanged.emit()
+
+    # Run state properties
+    @Property(bool, notify=runStateChanged)
+    def running(self) -> bool:
+        return self._running
+
+    @Property(str, notify=runStateChanged)
+    def currentOperation(self) -> str:
+        return self._current_operation
+
+    @Property(str, notify=runStateChanged)
+    def statusText(self) -> str:
+        return self._status_text
+
+    @Property(float, notify=runStateChanged)
+    def progressValue(self) -> float:
+        return self._progress_value
+
+    @Property(float, notify=runStateChanged)
+    def progressMax(self) -> float:
+        return self._progress_max
+
+    @Property(bool, notify=runStateChanged)
+    def progressIndeterminate(self) -> bool:
+        return self._progress_indeterminate
+
+    @Property(int, notify=runStateChanged)
+    def downloadedCount(self) -> int:
+        return self._downloaded_count
+
+    @Property(int, notify=runStateChanged)
+    def skippedCount(self) -> int:
+        return self._skipped_count
+
+    @Property(int, notify=runStateChanged)
+    def errorCount(self) -> int:
+        return self._error_count
+
+    @Property(str, notify=runStateChanged)
+    def etaText(self) -> str:
+        return self._eta_text
+
+    @Property(str, notify=settingsChanged)
+    def settingsFilePath(self) -> str:
+        return str(self._settings_path)
+
+    # ---- Browsing level helpers ----
+    @Slot(int, result=bool)
+    def hasLevel(self, level: int) -> bool:
+        return level in self._browsing_levels
+
+    @Slot(int, bool)
+    def setLevel(self, level: int, enabled: bool) -> None:
+        if enabled:
+            self._browsing_levels.add(level)
+        else:
+            self._browsing_levels.discard(level)
+        self.settingsChanged.emit()
+
+    @Slot("QVariantList")
+    def setLevelPreset(self, levels: list) -> None:
+        self._browsing_levels = {int(x) for x in levels}
+        self.settingsChanged.emit()
+
+    # ---- URL parsing & async model title lookup ----
+    def _parse_url_now(self, *, trigger_lookup: bool) -> None:
+        raw = self._url.strip()
+        if not raw:
+            self._url_valid = False
+            self._detected_model_id = ""
+            self._detected_version_id = ""
+            self._model_title = ""
+            return
+        try:
+            model_id, version_id, _ = parse_civitai_model_url(raw)
+        except ValueError:
+            self._url_valid = False
+            self._detected_model_id = ""
+            self._detected_version_id = ""
+            self._model_title = ""
+            return
+        self._url_valid = True
+        self._detected_model_id = model_id
+        self._detected_version_id = version_id or ""
+        cached = self._resolved_titles.get((model_id, self._detected_version_id))
+        if cached:
+            self._model_title = cached
+        elif trigger_lookup:
+            self._model_title = ""
+            self._lookup_seq += 1
+            seq = self._lookup_seq
+            api_key = self._api_key.strip()
+            self_ref = weakref.ref(self)
+            threading.Thread(
+                target=self._fetch_title_worker,
+                args=(self_ref, seq, model_id, version_id, api_key),
+                daemon=True,
+            ).start()
+
+    @staticmethod
+    def _fetch_title_worker(self_ref: weakref.ref[AppController], seq: int, model_id: str, version_id: str | None, api_key: str) -> None:
+        try:
+            headers = {"User-Agent": "Civitai-Gallery-Downloader/1.0"}
+            if api_key:
+                headers["Authorization"] = f"Bearer {api_key}"
+            req = urllib.request.Request(f"https://civitai.com/api/v1/models/{model_id}", headers=headers)
+            with urllib.request.build_opener(CivitaiApiRedirectHandler()).open(req, timeout=8) as resp:
+                model = json.loads(resp.read().decode("utf-8"))
+            title = str(model.get("name") or "").strip()
+            if version_id:
+                for ver in model.get("modelVersions", []):
+                    if str(ver.get("id")) == str(version_id):
+                        title = str(ver.get("name") or title).strip()
+                        break
+            target = self_ref()
+            if target is not None and title and seq == target._lookup_seq:
+                target.modelTitleFetched.emit(f"{model_id}:{version_id or ''}", title)
+        except (OSError, ValueError, TypeError, AttributeError, RuntimeError):
+            pass
+
+    @Slot(str, str)
+    def _on_model_title_fetched(self, key: str, title: str) -> None:
+        mid, _, vid = key.partition(":")
+        self._resolved_titles[(mid, vid)] = title
+        if self._detected_model_id == mid and self._detected_version_id == vid:
+            self._model_title = title
+            self.urlStateChanged.emit()
+
+    # ---- Settings persistence ----
+    @Slot(result=bool)
+    def saveSettings(self) -> bool:
+        self._settings.update({
+            "url": self._url.strip(),
+            "output": self._output_dir.strip(),
+            "quality": self._quality,
+            "workers": self._workers,
+            "image_limit": self._image_limit,
+            "sort": self._sort,
+            "period": self._period,
+            "version_distribution": VERSION_DIST_VALUES.get(self._version_distribution, "combined"),
+            "verify_existing_posts": self._verify_existing_posts,
+            "base_models": self._base_models.strip(),
+            "username": self._username.strip(),
+            "tag_ids": self._tag_ids.strip(),
+            "browsing_levels": sorted(self._browsing_levels) or [1],
+            "orientation": self._orientation,
+            "gender": self._gender,
+            "strict_gender": self._strict_gender,
+            "min_width": self._min_width.strip(),
+            "min_height": self._min_height.strip(),
+            "min_reactions": self._min_reactions.strip(),
+            "require_meta": self._require_meta,
+            "save_meta": self._save_meta,
+            "create_zip": self._create_zip,
+            "include_words": self._include_words.strip(),
+            "exclude_words": self._exclude_words.strip(),
+            "skip_buzz": self._skip_prompt_blacklist,
+            "skip_author_blacklist": self._skip_author_blacklist,
+            "dark_mode": self._dark_mode,
+            "animations_enabled": self._animations_enabled,
+        })
+        try:
+            self._settings = save_settings(self._settings_path, self._settings)
+            return True
+        except (OSError, ValueError, TypeError) as exc:
+            self.toastRequested.emit(f"Ошибка сохранения настроек: {exc}", "error")
+            return False
+
+    def loadWindowGeometry(self) -> str:
+        return str(self._settings.get("window_geometry", "")).strip()
+
+    @Slot(str)
+    def saveWindowGeometry(self, geom: str) -> None:
+        if re.fullmatch(r"\d{3,4}x\d{3,4}(?:[+-]\d+[+-]\d+)?", geom.strip()):
+            self._settings["window_geometry"] = geom.strip()
+            try:
+                self._settings = save_settings(self._settings_path, self._settings)
+            except (OSError, ValueError, TypeError):
+                pass
+
+    # ---- Utilities / Dialogs ----
+    @Slot(result=str)
+    def pasteUrlFromClipboard(self) -> str:
+        cb = QGuiApplication.clipboard()
+        text = cb.text().strip() if cb else ""
+        if text:
+            self.url = text
+        return text
+
+    @Slot(result=str)
+    def clipboardText(self) -> str:
+        cb = QGuiApplication.clipboard()
+        return cb.text() if cb else ""
+
+    @Slot()
+    def browseOutputFolder(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(None, "Выберите папку сохранения", self._output_dir or str(APP_DIR))
+        if chosen:
+            self.outputDir = chosen
+            self.saveSettings()
+
+    @Slot()
+    def openOutputFolder(self) -> None:
+        folder = Path(self._output_dir.strip() or APP_DIR / "downloads")
+        folder.mkdir(parents=True, exist_ok=True)
+        if sys.platform == "win32":
+            os.startfile(str(folder))
+        else:
+            subprocess.Popen(["xdg-open", str(folder)])
+
+    @Slot()
+    def exportLogDialog(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(None, "Экспорт журнала", "civitai_log.log", "Log (*.log);;Text (*.txt)")
+        if path:
+            Path(path).write_text(self.logModel.export_text(), encoding="utf-8")
+            self.toastRequested.emit(f"Журнал сохранён: {Path(path).name}", "success")
+
+    @Slot()
+    def importPromptBlacklistDialog(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(None, "Импорт категорий промптов", "", "JSON (*.json)")
+        if path:
+            try:
+                self.promptModel.import_json(Path(path))
+                self.toastRequested.emit("Чёрный список промптов импортирован.", "success")
+            except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+                self.toastRequested.emit(f"Ошибка импорта: {exc}", "error")
+
+    @Slot()
+    def exportPromptBlacklistDialog(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(None, "Экспорт категорий промптов", "prompt_blocklist_categories.json", "JSON (*.json)")
+        if path:
+            try:
+                self.promptModel.export_json(Path(path))
+                self.toastRequested.emit("Чёрный список промптов экспортирован.", "success")
+            except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+                self.toastRequested.emit(f"Ошибка экспорта: {exc}", "error")
+
+    @Slot()
+    def importAuthorBlacklistDialog(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(None, "Импорт чёрного списка авторов", "", "JSON или TXT (*.json *.txt)")
+        if path:
+            try:
+                added = self.authorModel.import_file(Path(path))
+                self.toastRequested.emit(f"Импортировано авторов: +{added}", "success")
+            except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+                self.toastRequested.emit(f"Ошибка импорта: {exc}", "error")
+
+    @Slot()
+    def exportAuthorBlacklistDialog(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(None, "Экспорт чёрного списка авторов", "author_blocklist.json", "JSON (*.json);;Text (*.txt)")
+        if path:
+            try:
+                self.authorModel.export_file(Path(path))
+                self.toastRequested.emit("Чёрный список авторов экспортирован.", "success")
+            except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+                self.toastRequested.emit(f"Ошибка экспорта: {exc}", "error")
+
+    @Slot()
+    def discoverBatchFromOutput(self) -> None:
+        src = Path(self._output_dir.strip() or APP_DIR / "downloads") / "Model_ID_Search"
+        urls = discover_urls(src)
+        if not urls:
+            self.toastRequested.emit("В папке загрузок модели не найдены.", "warning")
+            return
+        res = self.batchModel.addUrls("\n".join(urls))
+        self.toastRequested.emit(f"Найдено моделей: +{res['added']} (дубликатов: {res['duplicates']})", "info")
+
+    # ---- JobSpec builder ----
+    def _build_job(self, *, override_url: str | None = None, override_output: str | None = None) -> JobSpec:
+        if not self._browsing_levels:
+            raise ValueError("Выберите хотя бы один уровень рейтинга (PG..XXX).")
+        url = (override_url if override_url is not None else self._url).strip()
+        model_id, version_id, clean_url = parse_civitai_model_url(url)
+        output_path = str(Path(override_output or self._output_dir.strip() or APP_DIR / "downloads").expanduser().resolve())
+        limit = int(self._image_limit.strip() or "0")
+        min_w = int(self._min_width.strip() or "0")
+        min_h = int(self._min_height.strip() or "0")
+        min_r = int(self._min_reactions.strip() or "0")
+        blocked_authors = tuple(self.authorModel.blocked_authors()) if self._skip_author_blacklist else ()
+        policy = FilterPolicy(
+            browsing_levels=tuple(sorted(self._browsing_levels)),
+            orientation=ORIENTATION_UI_TO_CORE.get(self._orientation, "any"),
+            min_width=min_w,
+            min_height=min_h,
+            min_reactions=min_r,
+            require_meta=self._require_meta,
+            include_words=tuple(w.strip() for w in self._include_words.split(",") if w.strip()),
+            exclude_words=tuple(w.strip() for w in self._exclude_words.split(",") if w.strip()),
+            gender=GENDER_UI_TO_CORE.get(self._gender, "any"),
+            strict_gender=self._strict_gender,
+            skip_prompt_blacklist=self._skip_prompt_blacklist,
+            blocked_authors=blocked_authors,
+        )
+        return JobSpec(
+            source="civitai",
+            output_dir=output_path,
+            model_id=model_id,
+            version_id=version_id,
+            source_url=clean_url,
+            username=self._username.strip() or None,
+            tag_ids=tuple(t.strip() for t in self._tag_ids.split(",") if t.strip()),
+            base_models=tuple(b.strip() for b in self._base_models.split(",") if b.strip()),
+            sort=self._sort,
+            period=self._period,
+            version_distribution=VERSION_DIST_VALUES.get(self._version_distribution, "combined"),
+            quality=QUALITY_UI_TO_CORE.get(self._quality, "original"),
+            image_limit=limit,
+            workers=self._workers,
+            redownload=self._redownload,
+            restart_scan=self._restart_scan,
+            verify_existing_posts=self._verify_existing_posts,
+            save_meta=self._save_meta,
+            create_zip=self._create_zip,
+            filter_policy=policy,
+        )
+
+    def _folder_name_for_job(self, job: JobSpec) -> str:
+        title = self._resolved_titles.get((job.model_id, job.version_id or ""))
+        if title:
+            safe = re.sub(r'[<>:"/\\|?*\t\n\r]+', "_", title).strip(". _")
+            safe = re.sub(r"\s+", " ", safe)[:140].rstrip(". _")
+            ident = job.version_id or job.model_id
+            if safe:
+                return f"{safe} [{ident}]"
+        return f"modelVersion_{job.version_id}" if job.version_id else f"model_{job.model_id}"
+
+    # ---- QProcess runner ----
+    def _start_qprocess(self, program: str, args: list[str], *, env_extra: dict[str, str] | None = None) -> None:
+        proc = QProcess(self)
+        proc.setWorkingDirectory(str(REPO_DIR))
+        proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        env = QProcessEnvironment.systemEnvironment()
+        env.remove("CIVITAI_API_KEY")
+        env.insert("PYTHONUTF8", "1")
+        env.insert("PYTHONIOENCODING", "utf-8")
+        if self._api_key.strip():
+            env.insert("CIVITAI_API_KEY", self._api_key.strip())
+        if env_extra:
+            for k, v in env_extra.items():
+                env.insert(k, v)
+        proc.setProcessEnvironment(env)
+        proc.readyReadStandardOutput.connect(self._on_process_output)
+        proc.finished.connect(self._on_process_finished)
+        proc.errorOccurred.connect(self._on_process_error)
+        self._stdout_buf = ""
+        self._process = proc
+        proc.start(program, args)
+
+    @Slot()
+    def startDownload(self) -> None:
+        if self._running:
+            return
+        try:
+            job = self._build_job()
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+            self.toastRequested.emit(str(exc), "error")
+            return
+        self.saveSettings()
+        folder_name = self._folder_name_for_job(job)
+        args = ["-u", str(DOWNLOADER), *build_downloader_args(job, folder_name=folder_name)]
+        if job.filter_policy.skip_prompt_blacklist:
+            flat_path = self._settings_path.parent / "prompt_blocklist_active.json"
+            self.promptModel._persist()
+            args += ["--prompt_blocklist_file", str(flat_path)]
+
+        self._reset_run_metrics("Загрузка галереи", f"Модель {job.model_id}", job.image_limit > 0, float(job.image_limit or 100))
+        self._run_mode = "single"
+        self._current_run_meta = {
+            "modelName": self._model_title or folder_name,
+            "targetUrl": job.source_url,
+            "recoveryStatus": "Проверяется" if job.verify_existing_posts else "Стандартный запуск",
+        }
+        if job.create_zip:
+            out_dir = Path(job.output_dir)
+            subdir = "Model_Version_ID_Search" if job.version_id else "Model_ID_Search"
+            zip_name = f"civitai-version-{job.version_id}.zip" if job.version_id else f"civitai-model-{job.model_id}.zip"
+            self._pending_zip_args = [
+                "-u", str(ZIPPER),
+                str(out_dir / subdir / folder_name),
+                str(out_dir / zip_name),
+                "--database", str(REPO_DIR / "tracking_database.sqlite"),
+                "--target-type", "modelVersion" if job.version_id else "model",
+                "--target-id", job.version_id or job.model_id,
+                "--quality", "HD" if job.quality == "original" else "SD",
+            ]
+        else:
+            self._pending_zip_args = None
+
+        self.logModel.append(f"Запуск: {job.source_url}")
+        self._start_qprocess(sys.executable, args)
+
+    @Slot()
+    def startCarouselRepair(self) -> None:
+        if self._running:
+            return
+        self.saveSettings()
+        out_dir = str(Path(self._output_dir.strip() or APP_DIR / "downloads").expanduser().resolve())
+        args = [
+            "-u", str(DOWNLOADER),
+            "--mode", "2", "--repair_carousels",
+            "--output_dir", out_dir,
+            "--semaphore_limit", str(self._workers),
+            "--gui_progress",
+            "--browsing_levels", ",".join(str(x) for x in sorted(self._browsing_levels)) or "1,2,4,8,16",
+        ]
+        if self._skip_author_blacklist and self.authorModel.blocked_authors():
+            args += ["--blocked_authors", ",".join(self.authorModel.blocked_authors())]
+        self._reset_run_metrics("Восстановление каруселей", "Сканирование локальной папки downloads", False, 100.0)
+        self._run_mode = "repair"
+        self._current_run_meta = {"modelName": "Восстановление каруселей", "targetUrl": out_dir, "recoveryStatus": "В процессе"}
+        self.logModel.append(f"Запуск восстановления каруселей: {out_dir}")
+        self._start_qprocess(sys.executable, args)
+
+    @Slot(bool)
+    def startBatch(self, failed_only: bool = False) -> None:
+        if self._running:
+            return
+        items = self.batchModel.items()
+        if not items:
+            self.toastRequested.emit("Очередь пакетной загрузки пуста.", "warning")
+            return
+        indices = [i for i, it in enumerate(items) if not failed_only or it.status == "failed"]
+        if not indices:
+            self.toastRequested.emit("Нет неудачных заданий для повтора.", "info")
+            return
+        self.saveSettings()
+        dest = Path(self._output_dir.strip() or APP_DIR / "downloads").expanduser().resolve()
+        dest.mkdir(parents=True, exist_ok=True)
+        try:
+            manifest = load_manifest(dest)
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+            quarantine_corrupt_manifest(dest)
+            manifest = {"version": 1, "completed": {}}
+            self.toastRequested.emit("Повреждённый batch manifest перенесён в резерв.", "warning")
+        save_manifest(dest, manifest)
+
+        self._batch_dest = dest
+        self._batch_manifest = manifest
+        self._batch_indices = indices
+        self._batch_pos = 0
+        self._run_mode = "batch"
+        self._reset_run_metrics("Пакетная загрузка", f"Заданий: {len(indices)}", True, float(len(indices)))
+        self._launch_next_batch_item()
+
+    def _launch_next_batch_item(self) -> None:
+        assert self._batch_dest is not None and self._batch_manifest is not None
+        while self._batch_pos < len(self._batch_indices) and not self._cancel_requested:
+            row = self._batch_indices[self._batch_pos]
+            item = self.batchModel.items()[row]
+            try:
+                job = self._build_job(override_url=item.url, override_output=str(self._batch_dest))
+            except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+                self.batchModel.update_row(row, status="failed", error_text=str(exc))
+                self._error_count += 1
+                self._batch_pos += 1
+                continue
+            folder = batch_folder(self._batch_dest, item.model_id, item.version_id, item.title or None)
+            key = job.canonical_hash()
+            completed = self._batch_manifest["completed"].get(key)
+            if completed and batch_record_valid(folder, completed):
+                self.batchModel.update_row(row, status="done", files_count=completed.get("files", 0), error_text="")
+                self._batch_pos += 1
+                self._progress_value = float(self._batch_pos)
+                self.runStateChanged.emit()
+                continue
+            folder.mkdir(parents=True, exist_ok=True)
+            self._batch_active_row = row
+            self._batch_active_folder = folder
+            self._batch_active_key = key
+            self._batch_job = job
+            self.batchModel.update_row(row, status="running", error_text="")
+            self._current_operation = f"Пакет {self._batch_pos + 1}/{len(self._batch_indices)} · {item.model_id}"
+            self._status_text = item.url
+            self.runStateChanged.emit()
+
+            args = ["-u", str(DOWNLOADER), *build_downloader_args(job, folder_name=folder.name), "--separate_carousel_quota"]
+            if job.filter_policy.skip_prompt_blacklist:
+                flat_path = self._settings_path.parent / "prompt_blocklist_active.json"
+                self.promptModel._persist()
+                args += ["--prompt_blocklist_file", str(flat_path)]
+            self._start_qprocess(
+                sys.executable,
+                args,
+                env_extra={
+                    "CIVITAI_BATCH_EXIT_STATUS": "1",
+                    "CIVITAI_TRACKING_DATABASE": str(self._batch_dest / ".batch-tracking.sqlite3"),
+                },
+            )
+            return
+
+        # Batch finished
+        self._running = False
+        self._current_operation = "Пакет завершён"
+        self._status_text = "Очередь пакетной загрузки обработана."
+        self._progress_indeterminate = False
+        self._progress_value = self._progress_max
+        self.runStateChanged.emit()
+        self.toastRequested.emit("Пакетная загрузка завершена.", "success")
+
+    @Slot()
+    def stopProcess(self) -> None:
+        if not self._running:
+            return
+        self._cancel_requested = True
+        self._current_operation = "Остановка…"
+        self._status_text = "Останавливаем процесс загрузки…"
+        self.runStateChanged.emit()
+        if self._process and self._process.state() != QProcess.ProcessState.NotRunning:
+            self._process.terminate()
+            QTimer.singleShot(2500, self._kill_if_still_running)
+
+    def _kill_if_still_running(self) -> None:
+        if self._process and self._process.state() != QProcess.ProcessState.NotRunning:
+            self._process.kill()
+
+    def _reset_run_metrics(self, op: str, status: str, determinate: bool, max_val: float) -> None:
+        self._running = True
+        self._cancel_requested = False
+        self._current_operation = op
+        self._status_text = status
+        self._progress_indeterminate = not determinate
+        self._progress_value = 0.0
+        self._progress_max = max(1.0, max_val)
+        self._downloaded_count = 0
+        self._skipped_count = 0
+        self._error_count = 0
+        self._api_items_count = 0
+        self._eta_text = ""
+        self._run_started_at = time.monotonic()
+        self.runStateChanged.emit()
+
+    @Slot()
+    def _on_process_output(self) -> None:
+        if not self._process:
+            return
+        chunk = bytes(self._process.readAllStandardOutput()).decode("utf-8", errors="replace")
+        self._stdout_buf += chunk
+        while "\n" in self._stdout_buf:
+            line, self._stdout_buf = self._stdout_buf.split("\n", 1)
+            self._handle_line(line.strip())
+
+    def _handle_line(self, line: str) -> None:
+        if not line:
+            return
+        event = None
+        if line.startswith("GUI_EVENT "):
+            try:
+                parsed = json.loads(line[len("GUI_EVENT "):])
+                if isinstance(parsed, dict):
+                    event = parsed
+            except ValueError:
+                event = None
+        if event:
+            etype = event.get("type")
+            if etype == "run-progress":
+                self._downloaded_count = int(event.get("downloaded", self._downloaded_count))
+                self._skipped_count = int(event.get("skipped", self._skipped_count))
+                self._api_items_count = int(event.get("api_items", self._api_items_count))
+                if not self._progress_indeterminate and self._run_mode == "single":
+                    self._progress_value = float(self._downloaded_count)
+                self._status_text = f"Скачано: {self._downloaded_count} · Пропущено: {self._skipped_count}"
+                elapsed = time.monotonic() - self._run_started_at
+                if not self._progress_indeterminate and self._downloaded_count >= 5 and elapsed >= 5 and self._progress_max > self._downloaded_count:
+                    rem = (self._progress_max - self._downloaded_count) * elapsed / self._downloaded_count
+                    self._eta_text = f"~{_format_eta(rem)}"
+                self.runStateChanged.emit()
+            elif etype == "zip-progress":
+                self._progress_indeterminate = False
+                self._progress_max = max(1.0, float(event.get("total", 1)))
+                self._progress_value = float(event.get("packed", 0))
+                self._status_text = f"Упаковка ZIP: {int(self._progress_value)}/{int(self._progress_max)}"
+                self.runStateChanged.emit()
+            return
+        self.logModel.append(line)
+        if self.logModel.classify(line) == "error":
+            self._error_count += 1
+            self.runStateChanged.emit()
+
+    @Slot(int, QProcess.ExitStatus)
+    def _on_process_finished(self, exit_code: int, _exit_status: QProcess.ExitStatus) -> None:
+        if self._stdout_buf.strip():
+            self._handle_line(self._stdout_buf.strip())
+            self._stdout_buf = ""
+
+        if self._run_mode == "batch" and self._batch_manifest is not None and self._batch_dest is not None:
+            row = self._batch_active_row
+            folder = self._batch_active_folder
+            if exit_code == 0 and folder and not self._cancel_requested:
+                try:
+                    snap = image_snapshot(folder)
+                    self._batch_manifest["completed"][self._batch_active_key] = {
+                        "url": self._batch_job.source_url if self._batch_job else "",
+                        "files": len(snap),
+                        "images": snap,
+                    }
+                    save_manifest(self._batch_dest, self._batch_manifest)
+                    self.batchModel.update_row(row, status="done", files_count=len(snap), error_text="")
+                except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+                    self.batchModel.update_row(row, status="failed", error_text=str(exc))
+            else:
+                self.batchModel.update_row(row, status="failed" if not self._cancel_requested else "pending", error_text=f"Код выхода {exit_code}")
+            self._batch_pos += 1
+            self._progress_value = float(self._batch_pos)
+            self._launch_next_batch_item()
+            return
+
+        if exit_code == 0 and not self._cancel_requested and self._pending_zip_args:
+            zip_args = self._pending_zip_args
+            self._pending_zip_args = None
+            self._current_operation = "Создание ZIP"
+            self._status_text = "Проверка и упаковка изображений…"
+            self._run_mode = "zip"
+            self.runStateChanged.emit()
+            self._start_qprocess(sys.executable, zip_args)
+            return
+
+        self._running = False
+        self._progress_indeterminate = False
+        if self._cancel_requested:
+            status_label = "Остановлено пользователем"
+        elif exit_code == 0:
+            status_label = "Завершено"
+            self._progress_value = self._progress_max
+        else:
+            status_label = f"Ошибка (код {exit_code})"
+
+        self._current_operation = status_label
+        self._status_text = f"{status_label}: скачано {self._downloaded_count}, пропущено {self._skipped_count}"
+        self._eta_text = ""
+        self.runStateChanged.emit()
+
+        if self._current_run_meta:
+            self.historyModel.add_record({
+                "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "modelName": self._current_run_meta.get("modelName", ""),
+                "targetUrl": self._current_run_meta.get("targetUrl", ""),
+                "apiItems": self._api_items_count,
+                "downloaded": self._downloaded_count,
+                "skipped": self._skipped_count,
+                "skipReasons": "Фильтры рейтинга / промпта / автора" if self._skipped_count else "Нет",
+                "apiErrors": self._error_count,
+                "networkErrors": 0,
+                "recoveryStatus": self._current_run_meta.get("recoveryStatus", ""),
+                "status": status_label,
+            })
+            self._current_run_meta = {}
+
+    @Slot(QProcess.ProcessError)
+    def _on_process_error(self, error: QProcess.ProcessError) -> None:
+        self._error_count += 1
+        self.logModel.append(f"Ошибка процесса QProcess: {error}")
+        self._running = False
+        self._progress_indeterminate = False
+        self._current_operation = "Ошибка запуска"
+        self._status_text = "Не удалось запустить процесс загрузчика."
+        self.runStateChanged.emit()
