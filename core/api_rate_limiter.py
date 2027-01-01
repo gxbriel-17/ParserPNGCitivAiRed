@@ -5,6 +5,7 @@ import random
 import time
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from core.http_security import trusted_url
 
 
 class ApiRateLimitPaused(RuntimeError):
@@ -108,6 +109,9 @@ class ApiRateLimiter:
         self.last_sent = loop.time()
 
     async def get(self, client, url, **kwargs):
+        if not trusted_url(str(url), "api"):
+            raise ValueError("Untrusted Civitai API URL")
+        kwargs["follow_redirects"] = False
         for attempt in range(self.max_attempts):
             response = await self._get_once(client, url, **kwargs)
             if response.status_code != 429:

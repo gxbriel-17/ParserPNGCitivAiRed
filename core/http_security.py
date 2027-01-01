@@ -5,6 +5,20 @@ from urllib.error import HTTPError
 from urllib.parse import urlparse
 from urllib.request import HTTPRedirectHandler, Request
 
+API_HOSTS = frozenset({"civitai.com", "www.civitai.com", "civitai.red", "www.civitai.red"})
+CDN_HOSTS = frozenset({"image.civitai.com", "video.civitai.com"})
+
+
+def trusted_url(raw: str, kind: str) -> bool:
+    try:
+        url = urlparse(raw)
+        return (url.scheme == "https" and "@" not in url.netloc and not url.username and not url.password
+                and url.port in (None, 443)
+                and (url.hostname in API_HOSTS and url.path.startswith("/api/") if kind == "api"
+                     else url.hostname in CDN_HOSTS if kind == "cdn" else False))
+    except (ValueError, TypeError):
+        return False
+
 
 class CivitaiApiRedirectHandler(HTTPRedirectHandler):
     """Follow HTTPS API redirects only within Civitai's API host allowlist."""

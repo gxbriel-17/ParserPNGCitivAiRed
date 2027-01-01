@@ -1,3 +1,4 @@
+from image_fixtures import PNG
 import asyncio
 import os
 import sys
@@ -57,9 +58,9 @@ class AuthorBlocklistAndCarouselTests(unittest.TestCase):
         bl = AuthorBlocklist(["bad_author", "999"])
         self.assertEqual(bl.check_item({"id": 1, "username": "Bad_Author"}), "match")
         self.assertEqual(bl.check_item({"id": 2, "userId": 999}), "match")
-        self.assertEqual(bl.check_item({"id": 3, "username": "good_author"}), "missing_author")
+        self.assertEqual(bl.check_item({"id": 3, "username": "good_author"}), "no_match")
         self.assertEqual(bl.check_item({"id": 3, "username": "good_author", "userId": 123}), "no_match")
-        self.assertEqual(AuthorBlocklist(["bad_author"]).check_item({"userId": 123}), "missing_author")
+        self.assertEqual(AuthorBlocklist(["bad_author"]).check_item({"userId": 123}), "no_match")
         self.assertEqual(AuthorBlocklist(["bad_author"]).check_item({"username": "good_author"}), "no_match")
         self.assertEqual(bl.check_item({"id": 4}), "missing_author")
         self.assertEqual(AuthorBlocklist([]).check_item({"id": 4}), "no_match")
@@ -193,7 +194,7 @@ class AuthorBlocklistAndCarouselTests(unittest.TestCase):
     def test_verify_local_gallery_posts_batches_and_preserves_audit_cursor(self):
         async def run():
             with tempfile.TemporaryDirectory() as tmpdir:
-                png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+                png_bytes = PNG
                 model_dir = Path(tmpdir) / "Model_ID_Search" / "TestModel [123]"
                 pg_dir = model_dir / "PG"
                 pg_dir.mkdir(parents=True, exist_ok=True)

@@ -1,0 +1,73 @@
+{
+  "author_cases": [
+    {
+      "name": "username_match_case_insensitive",
+      "blocked": ["BadArtist", "12345"],
+      "item": {"id": 1, "username": "badartist"},
+      "expected": "match"
+    },
+    {
+      "name": "numeric_id_match",
+      "blocked": ["BadArtist", "12345"],
+      "item": {"id": 2, "userId": 12345},
+      "expected": "match"
+    },
+    {
+      "name": "numeric_id_in_list_does_not_block_username_only_good_author",
+      "blocked": ["12345"],
+      "item": {"id": 3, "username": "good_artist"},
+      "expected": "no_match"
+    },
+    {
+      "name": "missing_author_skipped_by_default",
+      "blocked": ["BadArtist"],
+      "item": {"id": 4},
+      "expected": "missing_author"
+    },
+    {
+      "name": "missing_author_allowed_when_policy_allow",
+      "blocked": ["BadArtist"],
+      "item": {"id": 5},
+      "unknown_author_policy": "allow",
+      "expected": "no_match"
+    },
+    {
+      "name": "empty_blocklist_allows_missing_author",
+      "blocked": [],
+      "item": {"id": 6},
+      "expected": "no_match"
+    }
+  ],
+  "scope_cases": [
+    {
+      "name": "exact_version_match",
+      "item": {"id": 10, "postId": 50, "modelVersionIds": [100, 200]},
+      "target": {"modelId": 10, "modelVersionId": 100, "expectedPostId": 50},
+      "expected_ok": true
+    },
+    {
+      "name": "wrong_version_rejected",
+      "item": {"id": 11, "postId": 50, "modelVersionIds": [200]},
+      "target": {"modelId": 10, "modelVersionId": 100},
+      "expected_ok": false
+    },
+    {
+      "name": "missing_model_version_ids_rejected_for_version_scope",
+      "item": {"id": 12, "postId": 50},
+      "target": {"modelId": 10, "modelVersionId": 100},
+      "expected_ok": false
+    },
+    {
+      "name": "mismatched_post_id_rejected",
+      "item": {"id": 13, "postId": 99, "modelVersionIds": [100]},
+      "target": {"modelId": 10, "modelVersionId": 100, "expectedPostId": 50},
+      "expected_ok": false
+    },
+    {
+      "name": "model_scope_checks_known_version_ids",
+      "item": {"id": 14, "modelVersionIds": [999]},
+      "target": {"modelId": 10, "knownVersionIds": [100, 200]},
+      "expected_ok": false
+    }
+  ]
+}

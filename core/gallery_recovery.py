@@ -36,7 +36,16 @@ class GalleryRecoveryStore:
         if "post_id" not in columns:
             self.connection.execute("ALTER TABLE images ADD COLUMN post_id TEXT")
         self.connection.execute("CREATE INDEX IF NOT EXISTS images_post ON images(post_id)")
-        self.connection.commit()
+        self.connection.execute("CREATE INDEX IF NOT EXISTS posts_saved_at ON posts(saved_at)")
+        check = self.connection.execute("PRAGMA quick_check(1)").fetchone()
+        if not check or check[0] != "ok":
+            raise sqlite3.DatabaseError(f"Gallery recovery database integrity check failed: {check}")
+        self.cleanup_expired()
+
+    def cleanup_expired(self) -> int:
+        with self.connection:
+            cur = self.connection.execute("DELETE FROM posts WHERE saved_at < ?", (time.time() - self.CACHE_TTL,))
+            return cur.rowcount
 
     def close(self):
         self.connection.close()
@@ -47,15 +56,22 @@ class GalleryRecoveryStore:
             if not item.get("id") or item.get("type") == "video":
                 continue
             data = {key: item.get(key) for key in (
-                "id", "postId", "username", "browsingLevel", "nsfwLevel", "url", "type"
+                "id", "postId", "username", "userId", "modelId", "modelVersionIds", "modelVersionId", "browsingLevel", "nsfwLevel", "url", "type", "width", "height", "provenance"
             ) if item.get(key) is not None}
             post_id = str(item["postId"]) if item.get("postId") is not None else None
             rows.append((str(item["id"]), json.dumps(data, ensure_ascii=False), post_id))
         with self.connection:
-            self.connection.executemany(
-                "INSERT INTO images (image_id, payload, post_id) VALUES (?, ?, ?) "
-                "ON CONFLICT(image_id) DO UPDATE SET payload=excluded.payload, post_id=excluded.post_id", rows
-            )
+            for image_id, payload, post_id in rows:
+                existing = self.connection.execute("SELECT payload FROM images WHERE image_id=?", (image_id,)).fetchone()
+                merged = json.loads(existing[0]) if existing else {}
+                merged.update({key: value for key, value in json.loads(payload).items()
+                               if value is not None and value != "" and value != []})
+                post_id = str(merged["postId"]) if merged.get("postId") is not None else post_id
+                self.connection.execute(
+                    "INSERT INTO images (image_id,payload,post_id) VALUES (?,?,?) "
+                    "ON CONFLICT(image_id) DO UPDATE SET payload=excluded.payload, post_id=excluded.post_id",
+                    (image_id, json.dumps(merged, ensure_ascii=False), post_id),
+                )
             if scope:
                 self.connection.executemany(
                     "INSERT OR IGNORE INTO gallery_members VALUES (?, ?)",
@@ -125,7 +141,11 @@ class GalleryRecoveryStore:
         row = self.connection.execute(
             "SELECT saved_at, payload FROM posts WHERE scope=? AND post_id=?", (scope, str(post_id))
         ).fetchone()
-        if not row or time.time() - row[0] > self.CACHE_TTL:
+        if not row:
+            return None
+        if time.time() - row[0] > self.CACHE_TTL:
+            with self.connection:
+                self.connection.execute("DELETE FROM posts WHERE scope=? AND post_id=?", (scope, str(post_id)))
             return None
         return json.loads(row[1])
 

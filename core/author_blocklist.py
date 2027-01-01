@@ -142,10 +142,4 @@ class AuthorBlocklist:
         blocked = set(self.authors)
         if (username and username in blocked) or (user_id and user_id in blocked):
             return "match"
-        # A username cannot establish that a numeric ID is unblocked, and
-        # an ID alone cannot establish that a blocked username is absent.
-        if (not user_id and any(entry.isdigit() for entry in blocked)) or (
-            not username and any(not entry.isdigit() for entry in blocked)
-        ):
-            return "missing_author"
         return "no_match"

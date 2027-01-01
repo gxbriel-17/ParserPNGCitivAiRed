@@ -6,6 +6,7 @@ import hashlib
 import json
 import sqlite3
 import sys
+import tempfile
 from pathlib import Path
 from zipfile import ZIP_STORED, ZipFile
 
@@ -16,7 +17,7 @@ def _emit_progress(packed: int, total: int) -> None:
     print("GUI_EVENT " + json.dumps({"version": 1, "type": "zip-progress", "packed": packed, "total": total}), flush=True)
 
 
-def _tracked_images(database: Path, target_type: str, target_id: str, quality: str) -> list[tuple[str, Path]]:
+def _tracked_images(database: Path, target_type: str, target_id: str, quality: str) -> list[tuple[str, Path, dict]]:
     if not database.is_file():
         raise FileNotFoundError(f"Tracking database not found: {database}")
     with closing(sqlite3.connect(f"file:{database.resolve().as_posix()}?mode=ro", uri=True)) as connection:
@@ -24,11 +25,26 @@ def _tracked_images(database: Path, target_type: str, target_id: str, quality: s
         required = {"image_id", "quality", "path", "target_type", "target_value"}
         if not required.issubset(columns):
             raise RuntimeError("Tracking database has no supported target-aware manifest columns.")
-        rows = connection.execute(
-            "SELECT image_id, path FROM tracked_images WHERE target_type = ? AND target_value = ? AND quality = ? ORDER BY image_id, path",
-            (target_type, target_id, quality),
-        ).fetchall()
-    return [(str(image_id), Path(path)) for image_id, path in rows]
+        has_provenance = bool(
+            connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='image_provenance'").fetchone()
+        )
+        if not has_provenance:
+            rows = connection.execute(
+                "SELECT t.image_id, t.path, NULL FROM tracked_images t "
+                "WHERE t.target_type = ? AND t.target_value = ? AND t.quality = ? ORDER BY t.image_id, t.path",
+                (target_type, target_id, quality),
+            ).fetchall()
+        else:
+            rows = connection.execute(
+                "SELECT t.image_id, t.path, p.payload FROM tracked_images t LEFT JOIN image_provenance p "
+                "ON t.image_key=p.image_key AND t.target_type=p.target_type AND t.target_value=p.target_value "
+                "WHERE t.target_type = ? AND t.target_value = ? AND t.quality = ? ORDER BY t.image_id, t.path",
+                (target_type, target_id, quality),
+            ).fetchall()
+    return [
+        (str(image_id), Path(path), json.loads(payload) if payload else {"status": "legacy_unverified"})
+        for image_id, path, payload in rows
+    ]
 
 
 def create_manifest_zip(source: Path, destination: Path, database: Path, target_type: str, target_id: str, quality: str) -> int:
@@ -37,8 +53,18 @@ def create_manifest_zip(source: Path, destination: Path, database: Path, target_
     if not rows:
         raise RuntimeError("No tracked image records match this model/version and quality.")
 
-    selected: dict[Path, dict[str, str]] = {}
-    for image_id, stored_path in rows:
+    selected: dict[Path, dict] = {}
+    seen_ids = set()
+    legacy_unverified_count = 0
+    for image_id, stored_path, provenance in rows:
+        if provenance.get("status") == "legacy_unverified":
+            legacy_unverified_count += 1
+            continue
+        if (provenance.get("status") != "gallery_verified"
+                or provenance.get("target_type") != target_type or provenance.get("target_id") != target_id):
+            continue
+        if image_id in seen_ids:
+            continue
         path = stored_path.resolve()
         try:
             relative = path.relative_to(source)
@@ -56,16 +82,25 @@ def create_manifest_zip(source: Path, destination: Path, database: Path, target_
             "path": relative.as_posix(),
             "sha256": digest.hexdigest(),
             "format": detected_format,
+            "size": path.stat().st_size,
+            "provenance": provenance,
         }
         previous = selected.get(path)
         if previous is None:
             selected[path] = record
+            seen_ids.add(image_id)
         elif previous["image_id"] != image_id:
             raise RuntimeError(f"Multiple image IDs point to the same file: {path}")
 
+    if not selected:
+        if legacy_unverified_count:
+            raise RuntimeError(
+                f"Legacy files have no verified Gallery provenance ({legacy_unverified_count} legacy_unverified); recheck the gallery first."
+            )
+        raise RuntimeError("No verified Gallery images match this target.")
     entries = sorted(selected.items(), key=lambda pair: pair[1]["path"].casefold())
     archive_manifest = {
-        "schema_version": 1,
+        "schema_version": 2,
         "source": "civitai",
         "target_type": target_type,
         "target_id": target_id,
@@ -73,11 +108,18 @@ def create_manifest_zip(source: Path, destination: Path, database: Path, target_
         "images": [record for _, record in entries],
     }
     destination.parent.mkdir(parents=True, exist_ok=True)
-    temporary = destination.with_name(destination.name + ".partial")
+    with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=destination.name + ".", suffix=".partial", delete=False) as file:
+        temporary = Path(file.name)
     try:
         with ZipFile(temporary, "w", compression=ZIP_STORED, allowZip64=True) as archive:
             for index, (path, record) in enumerate(entries, start=1):
-                archive.write(path, arcname=record["path"])
+                digest = hashlib.sha256()
+                with path.open("rb") as source_file, archive.open(record["path"], "w", force_zip64=True) as output:
+                    for block in iter(lambda: source_file.read(1024 * 1024), b""):
+                        digest.update(block)
+                        output.write(block)
+                if digest.hexdigest() != record["sha256"]:
+                    raise RuntimeError(f"Image changed during archive creation: {path}")
                 if index % 100 == 0 or index == len(entries):
                     _emit_progress(index, len(entries))
             archive.writestr("manifest.json", json.dumps(archive_manifest, ensure_ascii=False, indent=2, sort_keys=True))

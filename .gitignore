@@ -15,3 +15,5 @@ downloads_rebuild/
 .serena/
 .env
 *.log
+
+.venv-audit/

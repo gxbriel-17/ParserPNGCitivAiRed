@@ -1,3 +1,4 @@
+importScripts('gallery-policy.js');
 const TOKEN_KEY = 'civitaiApiKey';
 const activeScans = new Set();
 const activeDownloadQueues = new Set();
@@ -36,6 +37,7 @@ async function storeImages(scope, images) {
     for (const image of images) {
       const record = {
         id: image.id,
+        source: image.source, modelVersionIds: image.modelVersionIds, modelVersionId: image.modelVersionId,
         url: image.url,
         type: image.type,
         width: image.width,
@@ -45,6 +47,8 @@ async function storeImages(scope, images) {
         username: image.username ?? image.user?.username,
         userId: image.userId ?? image.user?.id,
         prompt: typeof image.prompt === 'string' ? image.prompt : typeof image.meta?.prompt === 'string' ? image.meta.prompt : undefined,
+        modelVersionIds: Array.isArray(image.modelVersionIds) ? image.modelVersionIds : undefined,
+        source: typeof image.source === 'string' ? image.source : undefined,
       };
       const key = `${scope}:${image.id}`;
       const get = store.get(key);
@@ -61,6 +65,8 @@ async function storeImages(scope, images) {
           username: record.username ?? existing.username,
           userId: record.userId ?? existing.userId,
           prompt: record.prompt ?? existing.prompt,
+          modelVersionIds: record.modelVersionIds ?? existing.modelVersionIds,
+          source: record.source ?? existing.source,
           scope,
           key,
         });
@@ -144,38 +150,30 @@ async function getPromptBlacklist() {
   return promptBlacklistPromise;
 }
 
-async function getAuthorBlacklist() {
-  if (!authorBlacklistPromise) {
-    authorBlacklistPromise = fetch(chrome.runtime.getURL('CivitAI_Image_grabber_upstream/author_blocklist.json'))
-      .then(response => {
-        if (!response.ok) return [];
-        return response.json();
-      })
-      .then(data => {
-        const list = Array.isArray(data) ? data : Array.isArray(data?.authors) ? data.authors : [];
-        return list.map(entry => String(entry).trim().toLowerCase()).filter(Boolean);
-      })
-      .catch(() => []);
+async function getAuthorConfig() {
+  const stored = await chrome.storage.local.get('authorBlacklist');
+  if (Object.hasOwn(stored, 'authorBlacklist')) {
+    const config = stored.authorBlacklist;
+    if (!config || !Array.isArray(config.authors) || !config.authors.every(x => typeof x === 'string'))
+      throw new Error('Invalid author blacklist configuration');
+    return { authors: CivitaiGalleryPolicy.parseAuthorEntries(config.authors.join(' ')),
+      enabled: config.enabled !== false, unknownAuthorPolicy: config.unknownAuthorPolicy === 'allow' ? 'allow' : 'skip' };
   }
-  return authorBlacklistPromise;
+  const response = await fetch(chrome.runtime.getURL('CivitAI_Image_grabber_upstream/author_blocklist.json'));
+  if (!response.ok) throw new Error('Unable to load author blacklist');
+  const data = await response.json();
+  const list = Array.isArray(data) ? data : data?.authors;
+  if (!Array.isArray(list) || !list.every(x => typeof x === 'string')) throw new Error('Invalid author blacklist');
+  return { authors: CivitaiGalleryPolicy.parseAuthorEntries(list.join(' ')), enabled: true, unknownAuthorPolicy: 'skip' };
+}
+
+async function getAuthorBlacklist() {
+  const config = await getAuthorConfig();
+  return config.enabled ? config.authors : [];
 }
 
 function authorFilterResult(item, blockedAuthors) {
-  if (!Array.isArray(blockedAuthors) || blockedAuthors.length === 0) return 'no_match';
-  const blocked = new Set(blockedAuthors.map(entry => String(entry).trim().toLowerCase()).filter(Boolean));
-  if (blocked.size === 0) return 'no_match';
-  const rawUser = item?.username ?? item?.user?.username;
-  const username = typeof rawUser === 'string' && rawUser.trim() ? rawUser.trim().toLowerCase() : null;
-  const rawId = item?.userId ?? item?.user?.id;
-  const userId = rawId !== null && rawId !== undefined && typeof rawId !== 'boolean' && /^\d+$/.test(String(rawId).trim())
-    ? String(rawId).trim()
-    : null;
-  if (!username && !userId) return 'missing_author';
-  if ((username && blocked.has(username)) || (userId && blocked.has(userId))) return 'match';
-  const needsId = [...blocked].some(entry => /^\d+$/.test(entry));
-  const needsUsername = [...blocked].some(entry => !/^\d+$/.test(entry));
-  if ((!userId && needsId) || (!username && needsUsername)) return 'missing_author';
-  return 'no_match';
+  return CivitaiGalleryPolicy.authorFilterResult(item, blockedAuthors);
 }
 
 function promptFilterResult(prompt, terms) {
@@ -195,50 +193,52 @@ function promptFilterResult(prompt, terms) {
 }
 
 function retryAfterMs(value) {
-  if (!value) return null;
+  if (value === null || value === undefined || value === '' || typeof value === 'boolean') return null;
   const seconds = Number(value);
   if (Number.isFinite(seconds) && seconds >= 0) return seconds * 1000;
   const date = Date.parse(value);
   return Number.isFinite(date) ? Math.max(0, date - Date.now()) : null;
 }
 
-async function fetchApiPage(url, token) {
-  let lastError;
-  let waited = 0;
-  for (let attempt = 0; attempt < 8 && waited < 90000; attempt++) {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 20000);
-    try {
-      const response = await fetch(url, {
-        headers: { Authorization: `Bearer ${token}` },
-        signal: controller.signal,
-        redirect: 'error',
-      });
+let apiChain = Promise.resolve();
+
+function fetchApiPage(url, token) {
+  const operation = apiChain.then(async () => {
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'https:' || !API_HOSTS.has(parsed.hostname) || parsed.username ||
+        parsed.password || (parsed.port && parsed.port !== '443') || !parsed.pathname.startsWith('/api/'))
+      throw new Error('Untrusted API URL');
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const pause = (await chrome.storage.local.get('apiPauseUntil')).apiPauseUntil || 0;
+      const remaining = pause - Date.now();
+      if (remaining > 90000) throw new Error('API pause is active; resume after ' + new Date(pause).toISOString());
+      if (remaining > 0) await wait(remaining);
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 20000);
+      let response;
+      try {
+        response = await fetch(parsed, { headers: { Authorization: 'Bearer ' + token },
+          signal: controller.signal, redirect: 'error' });
+      } finally { clearTimeout(timeout); }
       if (response.ok) return response;
-      const error = new Error(`Civitai API HTTP ${response.status}`);
-      error.status = response.status;
-      if (response.status !== 429 && response.status < 500) throw error;
-      lastError = error;
-      const retryAfter = retryAfterMs(response.headers.get('Retry-After'));
-      const delay = Math.min(30000, retryAfter ?? Math.min(10000, 600 * (2 ** attempt))) * (retryAfter === null ? 0.8 + Math.random() * 0.4 : 1);
-      if (waited + delay > 90000) break;
-      waited += delay;
-      await wait(delay);
-    } catch (error) {
-      if (error.status && error.status !== 429 && error.status < 500) throw error;
-      lastError = error;
-      if (attempt < 7) {
-        const delay = Math.min(10000, 600 * (2 ** attempt)) * (0.8 + Math.random() * 0.4);
-        if (waited + delay > 90000) break;
-        waited += delay;
+      if (response.status !== 429 && response.status < 500)
+        throw new Error('Civitai API HTTP ' + response.status);
+      let body = null;
+      try { body = await response.clone().json(); } catch (_) {}
+      const delay = retryAfterMs(response.headers.get('Retry-After')) ??
+        retryAfterMs(response.headers.get('X-Retry-After')) ??
+        retryAfterMs(body?.retry_after) ??
+        Math.min(10000, 600 * (2 ** attempt)) * (0.8 + Math.random() * 0.4);
+      if (response.status === 429) {
+        await chrome.storage.local.set({ apiPauseUntil: Math.max(pause, Date.now() + delay) });
+      } else {
         await wait(delay);
       }
-    } finally {
-      clearTimeout(timeout);
     }
-  }
-  if (lastError?.status === 429) lastError.message += ' (исчерпан бюджет повторов/ожидания)';
-  throw lastError || new Error('Civitai API request failed after retries.');
+    throw new Error('Civitai API retry budget exhausted; resume later.');
+  });
+  apiChain = operation.catch(() => {});
+  return operation;
 }
 
 async function runScan(scope) {
@@ -253,6 +253,14 @@ async function runScan(scope) {
       await setState(scope, { ...state, running: false, error: 'Сначала сохраните Civitai API key.' });
       await chrome.alarms.clear(alarmName(scope));
       return;
+    }
+    if (!state.knownVersionIds) {
+      const modelUrl = new URL('https://civitai.com/api/v1/models/' + encodeURIComponent(state.target.modelId));
+      const model = await (await fetchApiPage(modelUrl, token)).json();
+      if (String(model.id) !== String(state.target.modelId) || !Array.isArray(model.modelVersions))
+        throw new Error('Cannot verify model versions');
+      state.knownVersionIds = model.modelVersions.map(v => v.id).filter(id => /^\d+$/.test(String(id)));
+      if (!state.knownVersionIds.length) throw new Error('No model versions available');
     }
     await setState(scope, { ...state, running: true, error: null });
     await chrome.alarms.create(alarmName(scope), { periodInMinutes: 0.5 });
@@ -272,7 +280,7 @@ async function runScan(scope) {
       const data = await response.json();
       if (!data || !Array.isArray(data.items) || !data.metadata || typeof data.metadata !== 'object' || Array.isArray(data.metadata) || !Object.hasOwn(data.metadata, 'nextPage')) throw new Error('Неожиданный формат страницы Civitai API; позиция сохранена.');
       const candidates = data.items.filter(item => item && item.type === 'image' && item.id && item.url);
-      const [blocklist, authorBlocklist] = await Promise.all([getPromptBlacklist(), getAuthorBlacklist()]);
+      const [blocklist, authorBlocklist, authorConfig] = await Promise.all([getPromptBlacklist(), getAuthorBlacklist(), getAuthorConfig()]);
       const items = [];
       let ratingUnknownCount = 0;
       let authorMatchCount = 0;
@@ -281,7 +289,10 @@ async function runScan(scope) {
       let promptNotEvaluableCount = 0;
       let promptNoMatchCount = 0;
       for (const item of candidates) {
-        const authorResult = authorFilterResult(item, authorBlocklist);
+        const scopeCheck = CivitaiGalleryPolicy.itemMatchesGalleryScope(item, { ...state.target, knownVersionIds: state.knownVersionIds });
+        if (!scopeCheck.ok) continue;
+        item.source = 'gallery_api_v2';
+        const authorResult = CivitaiGalleryPolicy.authorFilterResult(item, authorBlocklist, authorConfig);
         if (authorResult === 'match') {
           authorMatchCount++;
           continue;
@@ -478,6 +489,18 @@ function firstPage(target) {
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   (async () => {
+    if (message.type === 'get-author-blacklist') {
+      sendResponse({ ok: true, config: await getAuthorConfig() }); return;
+    }
+    if (message.type === 'set-author-blacklist') {
+      const input = message.config;
+      if (!input || !Array.isArray(input.authors) || !input.authors.every(x => typeof x === 'string'))
+        throw new Error('Invalid author blacklist');
+      const config = { authors: CivitaiGalleryPolicy.parseAuthorEntries(input.authors.join(' ')),
+        enabled: input.enabled !== false, unknownAuthorPolicy: input.unknownAuthorPolicy === 'allow' ? 'allow' : 'skip' };
+      await chrome.storage.local.set({ authorBlacklist: config });
+      sendResponse({ ok: true, config }); return;
+    }
     const senderTabId = _sender.tab?.id;
     if (message.type === 'remember-tab-target') {
       if (!Number.isInteger(senderTabId) || !message.target?.modelId) throw new Error('Не удалось определить вкладку модели.');
@@ -487,7 +510,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     }
     if (message.type === 'collect-image-id') {
       let target = message.target;
-      if (!target && Number.isInteger(senderTabId)) {
+      if (!target && !message.fromImagePage && Number.isInteger(senderTabId)) {
         target = (await chrome.storage.session.get(`tab-target:${senderTabId}`))[`tab-target:${senderTabId}`];
       }
       if (!target?.modelId || !/^\d+$/.test(String(message.id))) throw new Error('Не удалось связать ID изображения с открытой моделью.');
@@ -533,10 +556,14 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       return;
     }
     if (message.type === 'enqueue-downloads') {
+      const verified = new Map((await readImages(scope)).filter(x => x.source === 'gallery_api_v2').map(x => [String(x.id), x]));
+
       if (!Array.isArray(message.items) || message.items.length === 0 || message.items.length > 10000) throw new Error('Список загрузки пуст или превышает предел 10 000 файлов.');
       const candidates = message.items.map(item => {
-        if (!item || !/^\d+$/.test(String(item.id)) || typeof item.url !== 'string' || item.url.length > 4096 || !validCdnUrl(item.url) || typeof item.filename !== 'string' || !/^CivitaiGallery\/model-\d+(?:-v\d+)?\/\d{6,}_image-\d+\.(?:png|jpe?g|webp|avif|gif|img)$/i.test(item.filename)) throw new Error('В manifest загрузки есть некорректная запись.');
-        return { id: String(item.id), url: item.url, filename: item.filename, browsingLevel: item.browsingLevel, prompt: item.prompt, username: item.username, userId: item.userId };
+        if (!item || !/^\d+$/.test(String(item.id)) || typeof item.url !== 'string' || item.url.length > 4096 || !validCdnUrl(item.url) || typeof item.filename !== 'string' || !/^CivitaiGallery\/model-\d+(?:-v\d+)?\/(?:\d{6,}_image-|image-)\d+\.(?:png|jpe?g|webp|avif|gif|img)$/i.test(item.filename)) throw new Error('В manifest загрузки есть некорректная запись.');
+        const trusted = verified.get(String(item.id));
+        if (!trusted) throw new Error('Image is not verified in this Gallery');
+        return { ...trusted, id: String(item.id), url: item.url, filename: item.filename };
       });
       if (JSON.stringify(candidates).length > 4_000_000) throw new Error('Очередь слишком велика для безопасного хранения браузером. Разделите загрузку на меньшие части.');
       const [blocklist, authorBlocklist] = await Promise.all([getPromptBlacklist(), getAuthorBlacklist()]);
@@ -548,7 +575,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       let promptNotEvaluable = 0;
       let promptNoMatch = 0;
       for (const item of candidates) {
-        const authorResult = authorFilterResult(item, authorBlocklist);
+        const authorResult = CivitaiGalleryPolicy.authorFilterResult(item, authorBlocklist, await getAuthorConfig());
         if (authorResult === 'match') {
           excludedAuthor++;
           continue;

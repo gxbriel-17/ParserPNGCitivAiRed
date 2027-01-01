@@ -27,6 +27,8 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 from core.validator import validate_image_file, validate_video_file
+from core.http_security import trusted_url
+from core.gallery_policy import item_matches_gallery_scope
 from core.api_rate_limiter import ApiRateLimiter, ApiRateLimitPaused
 from core.author_blocklist import AuthorBlocklist, parse_author_entries
 from core.gallery_recovery import GalleryRecoveryStore
@@ -492,6 +494,12 @@ class CivitaiDownloader:
                 )
             ''')
             cursor.execute('CREATE INDEX IF NOT EXISTS idx_tracked_images_key ON tracked_images (image_key)')
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS image_provenance (
+                    image_key TEXT NOT NULL, target_type TEXT NOT NULL, target_value TEXT NOT NULL,
+                    payload TEXT NOT NULL, PRIMARY KEY(image_key, target_type, target_value)
+                )
+            """)
             # Create image_tags table
             cursor.execute('''
                 CREATE TABLE IF NOT EXISTS image_tags (
@@ -537,7 +545,7 @@ class CivitaiDownloader:
     async def _get_client(self) -> httpx.AsyncClient:
         """Lazily creates and returns the shared httpx.AsyncClient instance."""
         if self._client is None or self._client.is_closed:
-             self._client = httpx.AsyncClient(headers=self.headers, timeout=self.timeout, follow_redirects=True)
+             self._client = httpx.AsyncClient(headers=self.headers, timeout=self.timeout, follow_redirects=False)
              self.logger.debug("Created new httpx.AsyncClient")
         return self._client
 
@@ -751,7 +759,15 @@ class CivitaiDownloader:
             validated = self._validate_next_page(next_page)
             if not validated:
                 raise ValueError("API returned an invalid nextPage")
-            return validated
+            current = dict(parse_qsl(urlparse(current_url).query))
+            parsed = urlparse(validated)
+            query = dict(parse_qsl(parsed.query))
+            for key in ("modelId", "modelVersionId", "postId", "username"):
+                if key in current:
+                    if key in query and query[key] != current[key]:
+                        raise ValueError("API changed pagination scope")
+                    query[key] = current[key]
+            return urlunparse(parsed._replace(query=urlencode(query)))
         return None
 
     def _gallery_browsing_level(self) -> Optional[int]:
@@ -1091,6 +1107,16 @@ class CivitaiDownloader:
                         continue
                     item_post_id = item.get("postId")
                     if item_post_id is not None and str(item_post_id) == post_id:
+                        if mode_specific_info.get("_scope_versions") is not None:
+                            ok, _ = item_matches_gallery_scope(
+                                item, model_id=mode_specific_info.get("_scope_model"),
+                                version_id=mode_specific_info.get("_scope_version"),
+                                known_version_ids=mode_specific_info["_scope_versions"],
+                                expected_post_id=post_id,
+                            )
+                            if not ok:
+                                invalid_post_items += 1
+                                continue
                         post_items.append(item)
                     else:
                         invalid_post_items += 1
@@ -1163,6 +1189,30 @@ class CivitaiDownloader:
                         and os.path.isfile(path) for item in post_items
                     ):
                         already_organized = True
+                if mode_specific_info.get("_scope_versions") is not None:
+                    checked = []
+                    for item in post_items:
+                        ok, _ = item_matches_gallery_scope(
+                            item, model_id=mode_specific_info.get("_scope_model"),
+                            version_id=mode_specific_info.get("_scope_version"),
+                            known_version_ids=mode_specific_info["_scope_versions"], expected_post_id=post_id,
+                        )
+                        if not ok:
+                            invalid_posts.add(post_id)
+                            continue
+                        item = dict(item)
+                        if context and ":" in context:
+                            target_type, target_id = context.split(":", 1)
+                            if target_type in ("model", "modelVersion") and target_id.isdigit():
+                                item["_provenance"] = {
+                                    "status": "gallery_verified", "source": "civitai_images_api_post",
+                                    "target_type": target_type, "target_id": target_id,
+                                    "post_id": post_id, "username": item.get("username"),
+                                    "user_id": item.get("userId"), "model_version_ids": item.get("modelVersionIds"),
+                                    "browsing_level": item.get("browsingLevel", item.get("nsfwLevel")),
+                                }
+                        checked.append(item)
+                    post_items = checked
                 if not already_organized:
                     await self._process_api_items(post_items, staging_dir,
                         dict(mode_specific_info, _carousel_completion=True), context)
@@ -1296,16 +1346,19 @@ class CivitaiDownloader:
             source = self._find_existing_image_path(image_id, search_root)
             if not source:
                 return False
+        if not validate_image_file(Path(source))[0]:
+            return False
         await self.mark_image_as_downloaded(
             image_id,
             source,
             quality,
             url=item.get("url"),
             context=context,
+            provenance=item.get("_provenance"),
         )
         return True
 
-    async def mark_image_as_downloaded(self, image_id: str, image_path: str, quality: str, tags: Optional[List[str]] = None, url: Optional[str] = None, checkpoint_name: Optional[str] = None, context: Optional[str] = None) -> None:
+    async def mark_image_as_downloaded(self, image_id: str, image_path: str, quality: str, tags: Optional[List[str]] = None, url: Optional[str] = None, checkpoint_name: Optional[str] = None, context: Optional[str] = None, provenance: Optional[Dict] = None) -> None:
         """Marks image as downloaded in DB (INSERT OR REPLACE image, DELETE/INSERT tags).
 
         Args:
@@ -1345,6 +1398,11 @@ class CivitaiDownloader:
                      (image_key, image_id, quality, path, download_date, url, checkpoint_name, target_type, target_value)
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                  ''', (image_key, image_id_str, quality, image_path, current_date, url, checkpoint_name, target_type, target_value))
+                 if provenance and target_type in ("model", "modelVersion") and target_value:
+                     cursor.execute(
+                         "INSERT OR REPLACE INTO image_provenance VALUES (?, ?, ?, ?)",
+                         (image_key, target_type, target_value, json.dumps(provenance, ensure_ascii=False)),
+                     )
                  # 2. Delete existing tags for this image
                  cursor.execute('DELETE FROM image_tags WHERE image_key = ?', (image_key,))
                  # 3. Insert new tags if any
@@ -1419,6 +1477,8 @@ class CivitaiDownloader:
              target_url = re.sub(r"width=\d{3,4}", "original=true", image_url)
              if target_url == image_url: target_url += ('&' if '?' in target_url else '?') + "original=true"
              self.logger.debug(f"HD URL: {target_url}")
+        if not trusted_url(target_url, "cdn"):
+            return False, None, "Untrusted CDN URL"
         final_image_path = None
         part_path = None
 
@@ -1480,6 +1540,9 @@ class CivitaiDownloader:
                     downloaded_size = 0
                     try:
                         os.makedirs(final_dir, exist_ok=True)
+                        min_free = max(total_size + 1024 * 1024, 5 * 1024 * 1024)
+                        if shutil.disk_usage(final_dir).free < min_free:
+                            return False, None, "Insufficient disk space"
                         async with aiofiles.open(part_path, "wb") as file:
                              for first_chunk in first_chunks:
                                  await file.write(first_chunk)
@@ -1833,6 +1896,11 @@ class CivitaiDownloader:
                 else:
                     already_tracked = await self.check_if_image_downloaded(str(image_id), self.quality, context=parent_result_key)
             if already_tracked:
+                if item.get("_provenance"):
+                    await self._adopt_existing_image(
+                        item, self.quality, parent_result_key, item_target_dir,
+                        search_root=mode_specific_info.get("disk_scan_root", target_dir),
+                    )
                 skip_reason = "Already tracked"; should_skip = True
                 if current_tag: # Update tags in DB if needed? Requires SELECT+UPDATE - skip for now. Pass.
                     pass # Simpler: Don't update tags on skipped items via this path.
@@ -2113,7 +2181,7 @@ class CivitaiDownloader:
                          self.per_model_counts[mv_id] = self.per_model_counts.get(mv_id, 0) + 1
 
              tags_to_mark = [current_tag] if current_tag else []
-             await self.mark_image_as_downloaded(str(image_id), final_image_path, self.quality, tags=tags_to_mark, url=item.get('url'), checkpoint_name=checkpoint_name, context=parent_result_key)
+             await self.mark_image_as_downloaded(str(image_id), final_image_path, self.quality, tags=tags_to_mark, url=item.get('url'), checkpoint_name=checkpoint_name, context=parent_result_key, provenance=item.get('_provenance'))
              self._update_disk_image_indexes(str(image_id), None, final_image_path)
              if not getattr(self.args, "no_meta_files", False):
                  await self._write_meta_data(meta, base_path_no_ext, str(image_id), username, base_model=model_name_for_meta)
@@ -2290,6 +2358,37 @@ class CivitaiDownloader:
                  self.logger.info(f"Processing {item_count} items from page {page_count}")
 
                  if items:
+                      if info.get("_scope_versions") is not None:
+                          accepted = []
+                          for item in items:
+                              ok, reason = item_matches_gallery_scope(
+                                  item, model_id=info.get("_scope_model"),
+                                  version_id=info.get("_scope_version"),
+                                  known_version_ids=info["_scope_versions"],
+                              )
+                              if ok:
+                                  accepted.append(item)
+                              else:
+                                  self.skipped_reasons_summary[reason] = self.skipped_reasons_summary.get(reason, 0) + 1
+                          items = accepted
+                      if "gallery_items" in info and parent_result_key and info.get("_scope_versions") is not None:
+                          items = [dict(item) for item in items]
+                          target_type, _, target_value = parent_result_key.partition(":")
+                          target_query = dict(parse_qsl(urlparse(initial_url).query))
+                          target_param = "modelId" if target_type == "model" else "modelVersionId"
+                          if (target_type in ("model", "modelVersion") and target_value.isdigit()
+                                  and (target_query.get(target_param) == target_value or
+                                       (target_type == "model" and info.get("_scope_model") == target_value
+                                        and str(target_query.get("modelVersionId")) in
+                                        {str(v) for v in info.get("_scope_versions", [])}))):
+                              for item in items:
+                                  item["_provenance"] = {
+                                      "status": "gallery_verified", "source": "civitai_images_api",
+                                      "target_type": target_type, "target_id": target_value,
+                                      "post_id": item.get("postId"), "username": item.get("username"),
+                                      "user_id": item.get("userId"), "model_version_ids": item.get("modelVersionIds"),
+                                      "browsing_level": item.get("browsingLevel", item.get("nsfwLevel")),
+                                  }
                       if identifier_status == 'Pending': identifier_status = 'Processing'
                       await self._process_api_items(items, target_dir, mode_specific_info, parent_result_key, model_id)
 
@@ -2343,7 +2442,7 @@ class CivitaiDownloader:
                      raise RuntimeError(fetch_fail_reason)
                  if url in self.failed_urls: fetch_fail_reason += " (check logs for specific URL error)"
                  if page_count == 1: identifier_status = 'Failed'; identifier_reason = fetch_fail_reason
-                 else: identifier_status = 'Completed (Fetch Error on Subsequent Page)'; identifier_reason = fetch_fail_reason
+                 else: identifier_status = 'Failed (Incomplete pagination)'; identifier_reason = fetch_fail_reason
                  self.logger.warning(f"Stopping pagination for {os.path.basename(target_dir)}: {fetch_fail_reason}."); break
 
         # Update final status
@@ -2374,7 +2473,8 @@ class CivitaiDownloader:
         elif continuation_pass:
             print(f"{'-'*60}\nPass [{continuation_pass}] done: +{identifier_api_items} API items | Total: {total_downloads} downloaded, {total_skipped} skipped\n{'-'*60}")
         else:
-            print(f"\n{'='*60}\nCompleted: {identifier_display}")
+            heading = "Completed" if identifier_status.startswith("Completed") else "Incomplete"
+            print(f"\n{'='*60}\n{heading}: {identifier_display}")
             print(f"Status: {identifier_status}")
             print(f"Downloaded: {total_downloads} | Skipped: {total_skipped} | API items: {total_api_items}")
             print(f"{'='*60}\n")
@@ -2869,6 +2969,9 @@ class CivitaiDownloader:
         store: GalleryRecoveryStore,
     ) -> int:
         info = dict(mode_specific_info or {})
+        if model_version_id is not None and "_scope_versions" not in info:
+            info["_scope_version"] = model_version_id
+            info["_scope_versions"] = [model_version_id]
         gallery_items: List[Dict[str, Any]] = []
         balance_state = info.get("_balance_state")
         if balance_state is not None:
@@ -2988,8 +3091,12 @@ class CivitaiDownloader:
                     model_title = str(details["name"]).strip()
             self._write_model_info_txt(target_dir, model_id=model_id, title=model_title)
         self.logger.info("Scanning combined gallery for model %s", model_id)
+        versions = await self._get_model_versions(model_id)
+        if not versions:
+            raise RuntimeError("Cannot verify model versions")
         return audit_count + await self._run_model_version_gallery_download(
-            self._image_api_url(**params), target_dir, None, parent_result_key, None
+            self._image_api_url(**params), target_dir,
+            {"_scope_model": str(model_id), "_scope_versions": [v[0] for v in versions]}, parent_result_key, None
         )
 
     async def _run_balanced_model_download(self, model_id, target_dir, context, common_params):
@@ -3042,6 +3149,8 @@ class CivitaiDownloader:
                     total += await self._run_model_version_gallery_download(
                         self._image_api_url(**params), target_dir,
                         {"_balanced": True, "_balance_resume": state["visited"],
+                         "_scope_model": str(model_id), "_scope_versions": [v[0] for v in versions],
+                         "_scope_version": version_id,
                          "_new_limit": new_limit, "_balance_state": state,
                          "_page_budget": 3 if limit else None},
                         context, version_id,
@@ -3280,7 +3389,10 @@ class CivitaiDownloader:
                  # Print clearer message to console
                  print(f"\nWARNING: {limit_msg}")
                  print(f"         Skipping tag '{tag_query}' - likely invalid.")
-                 return [] # Return empty list to signal abortion due to limit
+                 if not hasattr(self, "_incomplete_tag_searches"):
+                     self._incomplete_tag_searches = {}
+                 self._incomplete_tag_searches[tag_query] = "page_limit"
+                 break # Preserve partial results at the page limit
 
              if url in visited_search_urls: self.logger.warning(f"Model search loop detected: {url}"); break
              visited_search_urls.add(url)
@@ -3330,7 +3442,11 @@ class CivitaiDownloader:
                      if url: await asyncio.sleep(1);
                      else: break
                  else: # Fetch helper failed
-                     self.logger.warning(f"Stopping model search pagination for '{tag_query}' due to fetch failure page {page_count}."); url = None; break
+                     self.logger.warning(f"Stopping model search pagination for '{tag_query}' due to fetch failure page {page_count}."); url = None
+                     if not hasattr(self, "_incomplete_tag_searches"):
+                         self._incomplete_tag_searches = {}
+                     self._incomplete_tag_searches[tag_query] = f"fetch_error_page_{page_count}"
+                     break
 
              except ApiRateLimitPaused:
                  raise

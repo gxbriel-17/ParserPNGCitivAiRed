@@ -7,6 +7,14 @@
   let scanTimer = 0;
   let lastRoute = '';
 
+  const EXCLUDED_SELECTOR = 'aside, nav, header, footer, [data-testid*="recommend" i], [data-testid*="related" i], [aria-label*="related" i], [class*="Related" i], [class*="Similar" i]';
+  const GALLERY_SELECTORS = [
+    '[data-testid*="gallery" i]',
+    '[data-testid*="model-images" i]',
+    '[aria-label*="Gallery" i]',
+    'section[id*="gallery" i]',
+  ];
+
   function modelTarget() {
     const match = location.pathname.match(/^\/models\/(\d+)/i);
     if (!match) return null;
@@ -22,17 +30,35 @@
     if (target) send({ type: 'remember-tab-target', target });
   }
 
-  function recordImageId(id, target) {
+  function isInsideGallery(node) {
+    if (!(node instanceof Element)) return false;
+    if (node.closest(EXCLUDED_SELECTOR)) return false;
+    for (const selector of GALLERY_SELECTORS) {
+      if (node.closest(selector)) return true;
+    }
+    const main = node.closest('main');
+    if (main && node.closest('a[href^="/images/"]')) {
+      // Only accept links inside main if a gallery section exists or the main grid holds image cards.
+      for (const selector of GALLERY_SELECTORS) {
+        if (main.querySelector(selector)) return false;
+      }
+      return Boolean(node.closest('[class*="grid" i], [class*="masonry" i], [role="list"]'));
+    }
+    return false;
+  }
+
+  function recordImageId(id, target, extra = {}) {
     const normalized = String(id);
     if (!/^\d+$/.test(normalized)) return;
-    const key = `${target?.modelId || 'tab'}:${target?.modelVersionId || 'all'}:${normalized}`;
+    const key = `${target?.modelId || 'image-page'}:${target?.modelVersionId || 'all'}:${normalized}`;
     if (seen.has(key)) return;
     seen.add(key);
-    send({ type: 'collect-image-id', id: normalized, target });
+    send({ type: 'collect-image-id', id: normalized, target, ...extra });
   }
 
   function inspectAnchor(anchor, target) {
     if (!(anchor instanceof HTMLAnchorElement)) return;
+    if (!isInsideGallery(anchor)) return;
     try {
       const url = new URL(anchor.getAttribute('href'), location.href);
       if (url.origin !== location.origin) return;
@@ -44,9 +70,10 @@
   }
 
   function inspectRoot(root, target) {
+    if (!target) return;
     if (root instanceof HTMLAnchorElement) inspectAnchor(root, target);
     if (root.querySelectorAll) {
-      for (const anchor of root.querySelectorAll('a[href]')) inspectAnchor(anchor, target);
+      for (const anchor of root.querySelectorAll('a[href*="/images/"]')) inspectAnchor(anchor, target);
     }
   }
 
@@ -85,13 +112,15 @@
       inspectRoot(document, target);
       return;
     }
+    // On /images/<id> do not bind blindly to a stale tab target; let background/popup verify scope via API.
     const imageMatch = location.pathname.match(/^\/images\/(\d+)/i);
-    if (imageMatch) recordImageId(imageMatch[1], null);
+    if (imageMatch) recordImageId(imageMatch[1], null, { fromImagePage: true });
   }
 
   document.addEventListener('click', event => {
     const anchor = event.target.closest?.('a[href]');
-    if (anchor) inspectAnchor(anchor, modelTarget());
+    const target = modelTarget();
+    if (anchor && target) inspectAnchor(anchor, target);
   }, true);
 
   let lastSearch = location.pathname + location.search;

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from image_fixtures import PNG
+
 import json
 import sqlite3
 import tempfile
@@ -15,9 +17,15 @@ class ZipManifestTests(unittest.TestCase):
     def create_db(self, path: Path, rows: list[tuple[str, str, str, str, str]]) -> None:
         with closing(sqlite3.connect(path)) as connection:
             connection.execute(
-                "CREATE TABLE tracked_images (image_id TEXT, path TEXT, target_type TEXT, target_value TEXT, quality TEXT)"
+                "CREATE TABLE tracked_images (image_key TEXT, image_id TEXT, path TEXT, target_type TEXT, target_value TEXT, quality TEXT)"
             )
-            connection.executemany("INSERT INTO tracked_images VALUES (?, ?, ?, ?, ?)", rows)
+            connection.execute("CREATE TABLE image_provenance (image_key TEXT, target_type TEXT, target_value TEXT, payload TEXT)")
+            for image_id, file, target_type, target_id, quality in rows:
+                connection.execute("INSERT INTO tracked_images VALUES (?, ?, ?, ?, ?, ?)",
+                                   (image_id, image_id, file, target_type, target_id, quality))
+                payload = {"status": "gallery_verified", "target_type": target_type, "target_id": target_id}
+                connection.execute("INSERT INTO image_provenance VALUES (?, ?, ?, ?)",
+                                   (image_id, target_type, target_id, json.dumps(payload)))
             connection.commit()
 
     def test_zip_contains_only_validated_tracked_images_and_manifest(self):
@@ -26,7 +34,7 @@ class ZipManifestTests(unittest.TestCase):
             source = root / "images"
             source.mkdir()
             image = source / "123.png"
-            image.write_bytes(b"\x89PNG\r\n\x1a\nsynthetic")
+            image.write_bytes(PNG)
             (source / "untracked.png").write_bytes(b"not an image")
             database = root / "tracking.sqlite"
             self.create_db(database, [
@@ -58,7 +66,7 @@ class ZipManifestTests(unittest.TestCase):
             source = root / "images"
             source.mkdir()
             external = root / "outside.png"
-            external.write_bytes(b"\x89PNG\r\n\x1a\nsynthetic")
+            external.write_bytes(PNG)
             database = root / "tracking.sqlite"
             self.create_db(database, [("1", str(external), "model", "42", "HD")])
             with self.assertRaisesRegex(RuntimeError, "outside the selected output folder"):

@@ -70,7 +70,7 @@ class BatchTests(unittest.TestCase):
             (folder / "2.png.part").write_bytes(b"partial")
             self.assertEqual(count_images(folder), 1)
             manifest = load_manifest(root)
-            manifest["completed"]["key"] = {"files": 1}
+            manifest["completed"]["key"] = {"files": 1, "url": "https://civitai.com/models/123"}
             save_manifest(root, manifest)
             self.assertEqual(load_manifest(root), manifest)
 

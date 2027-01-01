@@ -95,6 +95,7 @@ class ModelGalleryTests(unittest.IsolatedAsyncioTestCase):
             gallery_base_models=None, gallery_username=None, gallery_tag_ids="123",
         )
         engine._run_model_version_gallery_download = AsyncMock(return_value=42)
+        engine._get_model_versions = AsyncMock(return_value=[(123, "version")])
         result = await engine._run_model_id_download("991328", "target", "model:991328")
         self.assertEqual(result, 42)
         engine._run_model_version_gallery_download.assert_awaited_once()

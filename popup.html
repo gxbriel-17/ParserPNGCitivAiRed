@@ -4,24 +4,55 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Civitai PNG Saver</title>
 <style>
-  body { width: 310px; margin: 0; padding: 16px; color: #202124; font: 14px/1.45 system-ui, sans-serif; }
-  h1 { margin: 0 0 8px; font-size: 17px; }
-  p { margin: 8px 0; color: #5f6368; }
-  .pin-hint { padding: 7px; border-radius: 6px; background: #f1f3f4; color: #3c4043; font-size: 12px; }
-  button { width: 100%; margin-top: 9px; padding: 10px; border: 0; border-radius: 7px; background: #2457d6; color: white; font-weight: 600; cursor: pointer; }
+  body { width: 330px; margin: 0; padding: 14px; color: #202124; font: 13px/1.4 system-ui, sans-serif; }
+  h1 { margin: 0 0 6px; font-size: 16px; }
+  p { margin: 6px 0; color: #5f6368; }
+  .pin-hint { padding: 6px 8px; border-radius: 6px; background: #f1f3f4; color: #3c4043; font-size: 11px; }
+  button { width: 100%; margin-top: 7px; padding: 8px 10px; border: 0; border-radius: 6px; background: #2457d6; color: white; font-weight: 600; cursor: pointer; font-size: 13px; }
   button.secondary { background: #e8eaed; color: #202124; }
-  input { box-sizing: border-box; width: 100%; margin-top: 6px; padding: 10px; border: 1px solid #dadce0; border-radius: 7px; }
-  #status { min-height: 40px; margin-top: 10px; white-space: pre-wrap; }
+  button.small { width: auto; margin-top: 4px; padding: 5px 8px; font-size: 12px; }
+  input, select, textarea { box-sizing: border-box; width: 100%; margin-top: 5px; padding: 7px 8px; border: 1px solid #dadce0; border-radius: 6px; font: inherit; }
+  details { margin-top: 10px; padding: 8px; border: 1px solid #dadce0; border-radius: 6px; background: #fafafa; }
+  summary { cursor: pointer; font-weight: 600; }
+  .row { display: flex; gap: 6px; align-items: center; margin-top: 6px; }
+  .row label { display: flex; align-items: center; gap: 5px; font-size: 12px; }
+  .row input[type="checkbox"] { width: auto; margin: 0; }
+  #author-list { max-height: 110px; overflow-y: auto; margin-top: 6px; border: 1px solid #e0e0e0; border-radius: 4px; background: #fff; }
+  .author-item { display: flex; justify-content: space-between; align-items: center; padding: 3px 6px; border-bottom: 1px solid #f1f3f4; font-size: 12px; }
+  .author-item button { width: auto; margin: 0; padding: 2px 6px; background: #fce8e6; color: #c5221f; font-size: 11px; }
+  #status { min-height: 36px; margin-top: 8px; white-space: pre-wrap; font-size: 12px; }
 </style>
 <h1>Civitai Gallery PNG Saver</h1>
-<p>Собирает список галереи через Civitai API. ID изображений из просмотренных каруселей добавляются к списку. Файлы сохраняются напрямую через менеджер загрузок браузера, без сборки ZIP в памяти.</p>
-<p class="pin-hint">Чтобы закрепить значок: нажмите пазл в панели браузера и рядом с Civitai Gallery PNG Saver нажмите булавку.</p>
+<p>Собирает галерею через Civitai API и подтверждает DOM-подсказки по модели/версии. Имена файлов стабильны по image ID.</p>
+<p class="pin-hint">Чтобы закрепить значок: нажмите пазл на панели браузера и рядом с Civitai Gallery PNG Saver нажмите булавку.</p>
 <input id="token" type="password" autocomplete="off" placeholder="Civitai API key" aria-label="Civitai API key">
 <button id="save-token" class="secondary">Сохранить ключ в этом браузере</button>
 <button id="scan" class="secondary">Посчитать всю галерею модели</button>
 <button id="download">Скачать изображения в папку браузера</button>
 <button id="cancel-downloads" class="secondary">Отменить очередь загрузки</button>
 <button id="clear" class="secondary">Очистить список</button>
+
+<details id="author-bl-panel">
+  <summary id="author-bl-summary">Чёрный список авторов (0)</summary>
+  <div class="row">
+    <label><input type="checkbox" id="author-bl-enabled" checked> Включён</label>
+    <select id="author-unknown-policy" aria-label="Политика при неизвестном авторе">
+      <option value="skip">Неизвестный автор: пропускать</option>
+      <option value="allow">Неизвестный автор: разрешать</option>
+    </select>
+  </div>
+  <textarea id="author-bulk" rows="2" placeholder="username, 123456 или https://civitai.com/user/..."></textarea>
+  <div class="row">
+    <button id="author-add" class="small">Добавить</button>
+    <button id="author-import" class="small secondary">Импорт JSON/TXT</button>
+    <button id="author-export" class="small secondary">Экспорт JSON</button>
+  </div>
+  <input id="author-search" type="search" placeholder="Поиск по списку авторов…">
+  <input id="author-import-file" type="file" accept=".json,.txt" hidden>
+  <div id="author-list"></div>
+</details>
+
 <p id="status">Прогресс сбора сохраняется, даже если закрыть это окно.</p>
+<script src="gallery-policy.js"></script>
 <script src="popup.js"></script>
 </html>

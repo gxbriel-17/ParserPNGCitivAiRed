@@ -60,17 +60,17 @@ class RateLimiterTests(unittest.IsolatedAsyncioTestCase):
 
         limiter = ApiRateLimiter(interval=0)
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-            results = await asyncio.gather(*(limiter.get(client, f"https://example.test/{i}") for i in range(4)))
+            results = await asyncio.gather(*(limiter.get(client, f"https://civitai.com/api/v1/images?i={i}") for i in range(4)))
         self.assertEqual(peak, 1)
         self.assertEqual(len(results), 4)
-        self.assertEqual(calls.count("https://example.test/0"), 2)
+        self.assertEqual(calls.count("https://civitai.com/api/v1/images?i=0"), 2)
 
     async def test_fallback_and_long_pause(self):
         limiter = ApiRateLimiter(interval=0, max_attempts=1)
         async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(429))) as client:
             with patch("core.api_rate_limiter.random.uniform", return_value=1):
                 with self.assertRaises(ApiRateLimitPaused) as error:
-                    await limiter.get(client, "https://example.test/page?cursor=abc")
+                    await limiter.get(client, "https://civitai.com/api/v1/images?cursor=abc")
         self.assertGreaterEqual(error.exception.delay, 1)
         self.assertGreaterEqual(limiter.paused_until, asyncio.get_running_loop().time())
 
@@ -83,6 +83,6 @@ class RateLimiterTests(unittest.IsolatedAsyncioTestCase):
             return httpx.Response(200)
         limiter = ApiRateLimiter(interval=0)
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-            await asyncio.gather(limiter.get(client, "https://example.test/a"),
-                                 limiter.get(client, "https://example.test/b"))
+            await asyncio.gather(limiter.get(client, "https://civitai.com/api/v1/images?i=a"),
+                                 limiter.get(client, "https://civitai.com/api/v1/images?i=b"))
         self.assertGreaterEqual(calls[1] - calls[0], 0.05)

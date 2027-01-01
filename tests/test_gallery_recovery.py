@@ -1,3 +1,4 @@
+from image_fixtures import PNG
 import asyncio
 import logging
 import json
@@ -191,7 +192,7 @@ class GalleryRecoveryTests(unittest.TestCase):
             incoming = Path(directory) / ".incoming"
             incoming.mkdir()
             for image_id in (1, 2):
-                (incoming / f"{image_id}.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"data")
+                (incoming / f"{image_id}.png").write_bytes(PNG)
             (incoming / ".api-resume-test.json").write_text(json.dumps({
                 "gallery_items": [{"id": 1, "postId": 9, "username": "artist"}]
             }), encoding="utf8")
@@ -233,7 +234,7 @@ class GalleryRecoveryTests(unittest.TestCase):
             root = Path(directory)
             incoming = root / ".incoming"
             incoming.mkdir()
-            (incoming / "1.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"data")
+            (incoming / "1.png").write_bytes(PNG)
             (incoming / "2.png.part").write_bytes(b"partial")
             (incoming / "3.png").write_bytes(b"invalid")
             store = GalleryRecoveryStore(directory)

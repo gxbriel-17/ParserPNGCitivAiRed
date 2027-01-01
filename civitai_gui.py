@@ -19,7 +19,7 @@ from urllib.parse import unquote, urlparse
 from core.author_blocklist import AuthorBlocklist
 from core.batch_download import (batch_folder, count_images, discover_urls, load_manifest,
                                  parse_urls, rename_legacy_folder, save_manifest,
-                                 source_folder_names, validate_destination)
+                                 source_folder_names, validate_destination, image_snapshot, batch_record_valid)
 from core.civitai_url import parse_civitai_model_url
 from core.blocklist import BlocklistConfig, MALE_STRICT_CATEGORY
 from core.contracts import FilterPolicy, JobSpec
@@ -388,6 +388,28 @@ class CivitaiGui:
             ttk.Button(rules, text="Редактор…", command=command).grid(row=row, column=1, sticky="ew", pady=4)
 
         layout = [None]
+        advanced_open = tk.BooleanVar(value=False)
+        advanced_summary = tk.StringVar()
+        def summarize(*_):
+            active = [self.orientation_var.get(), self.gender_var.get()]
+            active += [name for name, var in (("ЧС промптов", self.skip_buzz_var),
+                       ("ЧС авторов", self.skip_author_blacklist_var), ("Метаданные", self.require_meta_var)) if var.get()]
+            advanced_summary.set(" · ".join(v for v in active if v not in ("Любая", "Любой")))
+        def toggle_advanced():
+            advanced_open.set(not advanced_open.get())
+            for panel in (dimensions, rules):
+                panel.grid() if advanced_open.get() else panel.grid_remove()
+            advanced_button.configure(text="Свернуть" if advanced_open.get() else "Развернуть")
+            layout[0] = None
+            resize(type("Size", (), {"width": canvas.winfo_width()})())
+        advanced_button = ttk.Button(e, text="Развернуть", command=toggle_advanced)
+        advanced_button.grid(row=2, column=1, sticky="e", pady=(4, 0))
+        ttk.Label(e, textvariable=advanced_summary, style="Hint.TLabel", wraplength=420).grid(row=2, column=0, sticky="w")
+        for panel in (dimensions, rules):
+            panel.grid_remove()
+        for var in (self.orientation_var, self.gender_var, self.skip_buzz_var, self.skip_author_blacklist_var, self.require_meta_var):
+            var.trace_add("write", summarize)
+        summarize()
         def resize(event):
             width = event.width
             canvas.coords(window, event.width / 2, 0)
@@ -395,7 +417,7 @@ class CivitaiGui:
             margin = max(12, (footer_shell.winfo_width() - width) // 2 + 12)
             footer.pack_configure(padx=(margin, margin + scrollbar.winfo_width()))
             status_label.configure(wraplength=max(250, width - 260))
-            columns = 3 if width >= 1250 else 2 if width >= 900 else 1
+            columns = 3 if width >= 1250 and advanced_open.get() else 2 if width >= 900 else 1
             if layout[0] != columns:
                 layout[0] = columns
                 dimensions.grid_forget()
@@ -409,6 +431,9 @@ class CivitaiGui:
                 else:
                     dimensions.grid(row=0, column=0, sticky="ew", padx=0)
                     rules.grid(row=1, column=0, sticky="ew", padx=0, pady=(4, 0))
+                if not advanced_open.get():
+                    dimensions.grid_remove()
+                    rules.grid_remove()
                 for item in (dl, gallery, extra):
                     item.grid_forget()
                 for col in range(3):
@@ -471,6 +496,13 @@ class CivitaiGui:
         status_label = ttk.Label(info, textvariable=self.status_var, anchor="w", justify="left")
         status_label.pack(side="left", fill="x", expand=True)
         ttk.Label(info, textvariable=self.count_var, font=("Segoe UI Semibold", 10)).pack(side="right")
+        log_bar = ttk.Frame(footer)
+        log_bar.pack(fill="x", pady=(0, 3))
+        self._log_visible = True
+        self._log_toggle_btn = ttk.Button(log_bar, text="Свернуть журнал", command=self._toggle_log)
+        self._log_toggle_btn.pack(side="left")
+        ttk.Button(log_bar, text="Поиск в журнале", command=self._find_in_log).pack(side="left", padx=(6, 0))
+        ttk.Button(log_bar, text="Экспорт лога…", command=self._export_log).pack(side="left", padx=(6, 0))
         self.log = scrolledtext.ScrolledText(footer, height=4, state="disabled", wrap="word", font=("Consolas", 9), background="#172b3b", foreground="#dce8f1", relief="flat", padx=10, pady=5)
         self.log.pack(fill="x")
         self.log.tag_configure("error", foreground="#ff9292")
@@ -486,6 +518,28 @@ class CivitaiGui:
     def _save_shortcut(self) -> None:
         if self._save_settings():
             self._append_log("Настройки сохранены.")
+
+    def _toggle_log(self) -> None:
+        if self._log_visible:
+            self.log.pack_forget()
+            self._log_visible = False
+            self._log_toggle_btn.configure(text="Показать журнал")
+        else:
+            self.log.pack(fill="x")
+            self._log_visible = True
+            self._log_toggle_btn.configure(text="Свернуть журнал")
+
+    def _export_log(self) -> None:
+        content = self.log.get("1.0", "end-1c")
+        path = filedialog.asksaveasfilename(
+            title="Экспорт журнала",
+            defaultextension=".log",
+            filetypes=[("Log files", "*.log"), ("Text files", "*.txt"), ("All files", "*.*")],
+            parent=self.root,
+        )
+        if path:
+            Path(path).write_text(content, encoding="utf-8")
+            self.status_var.set(f"Журнал сохранён: {Path(path).name}")
 
     def _find_in_log(self) -> None:
         term = simpledialog.askstring("Поиск в журнале", "Текст для поиска", initialvalue=self._log_search_term, parent=self.root)
@@ -762,14 +816,21 @@ class CivitaiGui:
                 current = replace(job, model_id=model_id, version_id=version_id, source_url=url)
                 key = current.canonical_hash()
                 completed = manifest["completed"].get(key)
-                if completed and folder.is_dir() and count_images(folder) >= completed["files"]:
+                if completed and batch_record_valid(folder, completed):
                     self.events.put(("log", f"Пакет {number}/{len(plan)} · модель {model_id} уже завершена."))
                     continue
                 existing = count_images(folder)
                 progress = manifest.setdefault("in_progress", {})
                 # Legacy partial downloads have no separate primary-frame count.
                 primary_before = int(progress.get(key, {}).get("primary", existing))
-                remaining = max(1, job.image_limit - primary_before) if job.image_limit else 0
+                if completed:
+                    # A legacy or damaged completion record must be rechecked.
+                    manifest["completed"].pop(key, None)
+                    primary_before = 0
+                remaining = max(0, job.image_limit - primary_before) if job.image_limit else 0
+                if job.image_limit and remaining == 0:
+                    primary_before = 0
+                    remaining = job.image_limit
                 current = replace(current, image_limit=remaining)
                 folder.mkdir(parents=True, exist_ok=True)
                 (folder / "civitai_link.url").write_text(f"[InternetShortcut]\nURL={url}\n", encoding="utf-8")
@@ -815,7 +876,8 @@ class CivitaiGui:
                     failures += 1
                     self.events.put(("log", f"Модель {model_id}: код {code}. Продолжаю очередь."))
                     continue
-                manifest["completed"][key] = {"files": count_images(folder), "url": url}
+                snapshot = image_snapshot(folder)
+                manifest["completed"][key] = {"files": len(snapshot), "url": url, "images": snapshot}
                 progress.pop(key, None)
                 save_manifest(dest, manifest)
             self.events.put(("cancelled",) if self.cancel_requested else
@@ -1303,7 +1365,11 @@ class CivitaiGui:
 
     def _author_blocklist_paths(self) -> tuple[Path, Path]:
         cfg_path = SETTINGS.parent / "author_blocklist.json"
-        flat_path = REPO_DIR / "author_blocklist.json"
+        flat_path = cfg_path
+        if not cfg_path.exists():
+            bundled = REPO_DIR / "author_blocklist.json"
+            if bundled.is_file():
+                AuthorBlocklist.load(bundled).save(cfg_path)
         return cfg_path, flat_path
 
     def _open_author_blocklist_editor(self) -> None:

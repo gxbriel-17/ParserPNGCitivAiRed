@@ -1,3 +1,4 @@
+from image_fixtures import PNG
 import asyncio
 import email.utils
 import os
@@ -285,7 +286,7 @@ class BalancedVersionIntegrationTests(unittest.TestCase):
             store.close()
             for i in (1001, 2001):
                 path = target / "PG" / f"{i}.png"
-                path.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+                path.write_bytes(PNG)
                 await dl.mark_image_as_downloaded(str(i), str(path), dl.quality, context="model:99")
             calls = []
             def handler(url, _):
@@ -296,7 +297,7 @@ class BalancedVersionIntegrationTests(unittest.TestCase):
                     {"id": base + n, "postId": pid, "username": "artist", "browsingLevel": 1,
                      "url": f"https://image.civitai.com/{base+n}.png"} for n in (1, 2)], "metadata": {}})
             api = FakeApiClient(handler)
-            downloads = FakeDownloadClient(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+            downloads = FakeDownloadClient(PNG)
             class HybridClient:
                 is_closed = False
                 async def get(self, url, **kwargs):
@@ -329,7 +330,7 @@ class BalancedVersionIntegrationTests(unittest.TestCase):
             target = Path(directory) / "gallery"
             (target / "PG").mkdir(parents=True)
             original = target / "PG" / "1001.png"
-            original.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+            original.write_bytes(PNG)
             store = GalleryRecoveryStore(str(target))
             store.remember_images([{"id": 1001, "postId": 77, "username": "artist", "browsingLevel": 1}])
             store.close()
@@ -343,7 +344,7 @@ class BalancedVersionIntegrationTests(unittest.TestCase):
                      "url": f"https://image.civitai.com/{n}.png"} for n in (1001, 1002)
                 ], "metadata": {}})
             api = FakeApiClient(handler)
-            downloads = FakeDownloadClient(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+            downloads = FakeDownloadClient(PNG)
             class HybridClient:
                 is_closed = False
                 async def get(self, url, **kwargs):
@@ -398,12 +399,12 @@ class BalancedVersionIntegrationTests(unittest.TestCase):
                 query = parse_qs(urlparse(url).query)
                 version = int(query["modelVersionId"][0])
                 requests.append(version)
-                items = [{"id": version * 100 + n, "type": "image", "browsingLevel": 1,
+                items = [{"id": version * 100 + n, "type": "image", "browsingLevel": 1, "modelVersionIds": [version],
                           "url": f"https://image.civitai.com/{version * 100 + n}.png"}
                          for n in range(1, counts[version] + 1)]
                 return FakeResponse(200, json_data={"items": items, "metadata": {}})
             api = FakeApiClient(handler)
-            downloads = FakeDownloadClient(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+            downloads = FakeDownloadClient(PNG)
             class HybridClient:
                 is_closed = False
                 async def get(self, url, **kwargs):
@@ -560,7 +561,7 @@ class TestApiRateLimiter(unittest.TestCase):
     def test_pause_saves_cursor_and_resumes_carousel_without_duplicate_posts(self):
         async def run():
             with tempfile.TemporaryDirectory() as tmpdir:
-                png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+                png_bytes = PNG
                 dl = make_downloader(tmpdir, max_new_images=2)
                 dl.api_limiter = ApiRateLimiter(interval=0.01, max_wait=0.05, max_attempts=2)
 
@@ -579,9 +580,9 @@ class TestApiRateLimiter(unittest.TestCase):
                     if url == page1_url:
                         return FakeResponse(200, json_data={
                             "items": [
-                                {"id": 1001, "postId": 10, "url": "https://image.civitai.com/1001.png", "nsfwLevel": 1},
-                                {"id": 1002, "postId": 10, "url": "https://image.civitai.com/1002.png", "nsfwLevel": 1},
-                                {"id": 1003, "postId": 20, "url": "https://image.civitai.com/1003.png", "nsfwLevel": 1},
+                                {"id": 1001, "modelVersionIds": [100], "postId": 10, "url": "https://image.civitai.com/1001.png", "nsfwLevel": 1},
+                                {"id": 1002, "modelVersionIds": [100], "postId": 10, "url": "https://image.civitai.com/1002.png", "nsfwLevel": 1},
+                                {"id": 1003, "modelVersionIds": [100], "postId": 20, "url": "https://image.civitai.com/1003.png", "nsfwLevel": 1},
                             ],
                             "metadata": {"nextPage": page2_url},
                         })
@@ -590,8 +591,8 @@ class TestApiRateLimiter(unittest.TestCase):
                     if url == post10_page1:
                         return FakeResponse(200, json_data={
                             "items": [
-                                {"id": 1001, "postId": 10, "url": "https://image.civitai.com/1001.png", "nsfwLevel": 1},
-                                {"id": 1002, "postId": 10, "url": "https://image.civitai.com/1002.png", "nsfwLevel": 1},
+                                {"id": 1001, "modelVersionIds": [100], "postId": 10, "url": "https://image.civitai.com/1001.png", "nsfwLevel": 1},
+                                {"id": 1002, "modelVersionIds": [100], "postId": 10, "url": "https://image.civitai.com/1002.png", "nsfwLevel": 1},
                             ],
                             "metadata": {"nextPage": post10_page2},
                         })
@@ -600,7 +601,7 @@ class TestApiRateLimiter(unittest.TestCase):
                             return FakeResponse(429, headers={"Retry-After": "10"})
                         return FakeResponse(200, json_data={
                             "items": [
-                                {"id": 1004, "postId": 10, "url": "https://image.civitai.com/1004.png", "nsfwLevel": 1},
+                                {"id": 1004, "modelVersionIds": [100], "postId": 10, "url": "https://image.civitai.com/1004.png", "nsfwLevel": 1},
                             ],
                             "metadata": {},
                         })
@@ -656,8 +657,8 @@ class TestApiRateLimiter(unittest.TestCase):
                 extra = await dl._complete_known_gallery_carousels(
                     target_dir,
                     [
-                        {"id": 1001, "postId": 10},
-                        {"id": 1002, "postId": 10},
+                        {"id": 1001, "modelVersionIds": [100], "postId": 10},
+                        {"id": 1002, "modelVersionIds": [100], "postId": 10},
                     ],
                     {"selected_carousel_post_ids": {"10"}},
                     "modelVersion:100",
@@ -673,7 +674,7 @@ class TestApiRateLimiter(unittest.TestCase):
     def test_image_download_concurrency_stays_at_5_independent_of_api_limiter(self):
         async def run():
             with tempfile.TemporaryDirectory() as tmpdir:
-                png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+                png_bytes = PNG
                 dl = make_downloader(tmpdir, semaphore_limit=5)
                 # Even if API limiter has a huge interval, CDN image downloads must run 5 in parallel
                 dl.api_limiter = ApiRateLimiter(interval=5.0)

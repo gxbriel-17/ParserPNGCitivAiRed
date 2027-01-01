@@ -21,18 +21,26 @@ def detect_image_format(header: bytes) -> str | None:
 
 
 def validate_image_file(path: Path) -> tuple[bool, str]:
-    """Validate that a downloaded file is non-empty and has valid image magic bytes."""
+    """Verify the container and decode pixels before accepting a download."""
     if not path.is_file():
         return False, "file_missing"
-    size = path.stat().st_size
-    if size <= 0:
+    if path.stat().st_size <= 0:
         return False, "empty_file"
-    with path.open("rb") as f:
-        header = f.read(16)
-    fmt = detect_image_format(header)
-    if fmt is None:
-        return False, "invalid_magic_bytes"
-    return True, fmt
+    try:
+        from PIL import Image
+        import warnings
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(path) as image:
+                fmt = (image.format or "").lower()
+                if fmt not in {"png", "jpeg", "webp", "avif", "gif"}:
+                    return False, "unsupported_format"
+                image.verify()
+            with Image.open(path) as image:
+                image.load()
+        return True, fmt
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError, Image.DecompressionBombWarning):
+        return False, "invalid_image"
 
 
 def validate_video_file(path: Path) -> tuple[bool, str]:

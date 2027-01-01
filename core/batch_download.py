@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import re
 import sqlite3
+import time
 from pathlib import Path
 
 from core.civitai_url import parse_civitai_model_url
@@ -125,9 +127,70 @@ def load_manifest(destination: Path) -> dict:
     if not path.exists():
         return {"version": 1, "completed": {}}
     data = json.loads(path.read_text(encoding="utf-8"))
-    if data.get("version") != 1 or not isinstance(data.get("completed"), dict):
+    if not isinstance(data, dict) or data.get("version") != 1 or not isinstance(data.get("completed"), dict):
         raise ValueError("Неверный файл состояния пакетной загрузки.")
+    for record in data["completed"].values():
+        if (not isinstance(record, dict) or type(record.get("files")) is not int
+                or record["files"] < 0 or not isinstance(record.get("url"), str)):
+            raise ValueError("Повреждена запись модели в состоянии пакетной загрузки.")
+        images = record.get("images")
+        if images is not None and (
+            not isinstance(images, dict)
+            or any(
+                not isinstance(k, str)
+                or not isinstance(v, dict)
+                or type(v.get("size")) is not int
+                or v["size"] < 0
+                or not isinstance(v.get("sha256"), str)
+                for k, v in images.items()
+            )
+        ):
+            raise ValueError("Повреждён снимок файлов в состоянии пакетной загрузки.")
+    if not isinstance(data.get("in_progress", {}), dict) or any(
+        not isinstance(v, dict) or type(v.get("primary")) is not int or v["primary"] < 0
+        for v in data.get("in_progress", {}).values()
+    ):
+        raise ValueError("Повреждён прогресс пакетной загрузки.")
     return data
+
+
+def quarantine_corrupt_manifest(destination: Path) -> Path | None:
+    """Move a corrupt batch manifest aside with a timestamped backup name."""
+    path = destination / ".civitai-batch.json"
+    if not path.is_file():
+        return None
+    backup = destination / f".civitai-batch.corrupt.{int(time.time())}.json"
+    os.replace(path, backup)
+    return backup
+
+
+def image_snapshot(folder: Path) -> dict:
+    """Record verified files for durable batch resume."""
+    from core.validator import validate_image_file
+    result = {}
+    for path in folder.rglob("*"):
+        if not path.is_file() or path.suffix.lower() not in IMAGE_SUFFIXES:
+            continue
+        valid, reason = validate_image_file(path)
+        if not valid:
+            raise ValueError(f"Повреждённое изображение: {path} ({reason})")
+        digest = hashlib.sha256()
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+        result[path.relative_to(folder).as_posix()] = {"size": path.stat().st_size, "sha256": digest.hexdigest()}
+    return result
+
+
+def batch_record_valid(folder: Path, record: dict) -> bool:
+    snapshot = record.get("images")
+    if not folder.is_dir() or not isinstance(snapshot, dict):
+        return False
+    try:
+        current = image_snapshot(folder)
+        return len(snapshot) == record["files"] and all(current.get(k) == v for k, v in snapshot.items())
+    except (OSError, ValueError):
+        return False
 
 
 def save_manifest(destination: Path, data: dict) -> None:
