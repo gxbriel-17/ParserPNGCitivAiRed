@@ -132,6 +132,12 @@ Rectangle {
                     }
                 }
             }
+            AppSwitch {
+                text: "Проверять ранее скачанные карусели"
+                tooltipText: "Перед загрузкой проверяет старые посты через API. Отключите для быстрой загрузки новых изображений."
+                checked: controller.verifyExistingPosts
+                onToggled: { controller.verifyExistingPosts = checked; dialog.edited = true }
+            }
             AppButton {
                 Layout.alignment: Qt.AlignRight
                 variant: "primary"

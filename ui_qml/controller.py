@@ -1290,6 +1290,10 @@ class AppController(QObject):
                         self._stage_name = "Загрузка изображений"
                 elif etype == "primary-count":
                     self._primary_count = int(event.get("count", 0))
+                    if self._stage_name == "Аудит локальных постов":
+                        self._stage_name = "Загрузка изображений"
+                        self._stage_done = self._stage_total = 0
+                        self._stage_rate = 0.0
                 elif etype in ("page-progress", "scan-summary"):
                     # Page totals may include previously tracked files or a different
                     # version's result entry. Only download-count counts new files.
@@ -1303,7 +1307,7 @@ class AppController(QObject):
                     if self._run_mode == "single" and self._primary_limit:
                         self._progress_value = min(self._primary_limit, self._downloaded_count)
                 elif etype == "stage-progress":
-                    self._stage_name = {"carousels": "Проверка каруселей", "organize": "Организация файлов"}.get(event.get("stage"), "Обработка")
+                    self._stage_name = {"carousels": "Проверка каруселей", "audit": "Аудит локальных постов", "organize": "Организация файлов"}.get(event.get("stage"), "Обработка")
                     self._stage_done = int(event.get("done", 0))
                     self._stage_total = int(event.get("total", 0))
                     self._stage_rate = float(event.get("files_per_second", 0))
@@ -1355,7 +1359,7 @@ class AppController(QObject):
             return
         self.logModel.append(line)
         changed = self._update_stage_from_log(line)
-        if changed:
+        if changed and not (self._stage_name == "Аудит локальных постов" and "remaining carousel frames" in line.lower()):
             self._stage_name = self._current_operation.split(" · ")[-1]
             self._stage_done = self._stage_total = 0
             self._stage_rate = 0.0

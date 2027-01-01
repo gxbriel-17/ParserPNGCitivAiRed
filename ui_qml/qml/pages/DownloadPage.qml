@@ -325,6 +325,7 @@ ColumnLayout {
                     }
                     AppCheckBox {
                         text: "Проверять ранее скачанные посты"
+                        tooltipText: "Проверяет старые карусели через API. Может занять несколько минут на модель."
                         checked: controller.verifyExistingPosts
                         onToggled: controller.verifyExistingPosts = checked
                     }

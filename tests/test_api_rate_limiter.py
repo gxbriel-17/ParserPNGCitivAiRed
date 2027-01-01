@@ -10,6 +10,39 @@ from core.api_rate_limiter import ApiRateLimiter, ApiRateLimitPaused, response_r
 
 
 class RateLimiterTests(unittest.IsolatedAsyncioTestCase):
+    async def test_bounded_overlap_preserves_start_spacing(self):
+        starts = []
+        active = peak = 0
+        async def handler(request):
+            nonlocal active, peak
+            starts.append(asyncio.get_running_loop().time())
+            active += 1
+            peak = max(peak, active)
+            await asyncio.sleep(0.10)
+            active -= 1
+            return httpx.Response(200)
+
+        limiter = ApiRateLimiter(interval=0.025, max_in_flight=3)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            await asyncio.gather(*(limiter.get(client, f"https://civitai.com/api/v1/images?i={i}") for i in range(6)))
+        self.assertGreater(peak, 1)
+        self.assertLessEqual(peak, 3)
+        self.assertTrue(all(b - a >= 0.020 for a, b in zip(starts, starts[1:])))
+
+    async def test_pause_received_while_next_start_waits_is_respected(self):
+        starts = []
+        async def handler(request):
+            starts.append(asyncio.get_running_loop().time())
+            if len(starts) == 1:
+                await asyncio.sleep(0.01)
+                return httpx.Response(429, headers={"Retry-After": "0.10"})
+            return httpx.Response(200)
+
+        limiter = ApiRateLimiter(interval=0.04, max_in_flight=3)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            await asyncio.gather(*(limiter.get(client, f"https://civitai.com/api/v1/images?i={i}") for i in range(2)))
+        self.assertGreaterEqual(starts[1] - starts[0], 0.10)
+
     async def test_interval_recovers_slowly_without_shortening_retry_after(self):
         limiter = ApiRateLimiter(interval=0.6)
         await limiter.record_429({"Retry-After": "30"})
