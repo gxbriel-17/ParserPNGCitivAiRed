@@ -1233,6 +1233,39 @@ class AppController(QObject):
             line, self._stdout_buf = self._stdout_buf.split("\n", 1)
             self._handle_line(line.strip())
 
+    def _format_operation_label(self, stage: str) -> str:
+        if self._run_mode == "batch" and self._batch_indices:
+            return f"Пакет {self._batch_pos + 1}/{len(self._batch_indices)} · {stage}"
+        return stage
+
+    def _update_stage_from_log(self, line: str) -> bool:
+        low = line.lower()
+        if "ограничил запросы" in low or "http 429" in low or "rate limit" in low:
+            self._current_operation = self._format_operation_label("Пауза API (429)")
+            self._status_text = line
+            return True
+        if "indexing legacy files" in low:
+            self._current_operation = self._format_operation_label("Индексация старых файлов")
+            self._status_text = "Сопоставляем локальные файлы с галереей…"
+            return True
+        if "checking" in low and "locally indexed posts" in low:
+            self._current_operation = self._format_operation_label("Аудит старых постов")
+            self._status_text = "Проверяем ранее скачанные посты на пропущенные кадры каруселей…"
+            return True
+        if "checking" in low and "remaining carousel frames" in low:
+            self._current_operation = self._format_operation_label("Докачка каруселей")
+            self._status_text = "Докачиваем оставшиеся кадры начатых каруселей…"
+            return True
+        if "running sorting for:" in low:
+            self._current_operation = self._format_operation_label("Сортировка по папкам")
+            self._status_text = "Раскладываем одиночные арты по рейтингу и объединяем карусели…"
+            return True
+        if "gallery organization complete:" in low:
+            self._current_operation = self._format_operation_label("Сортировка завершена")
+            self._status_text = line.split("INFO - ")[-1] if "INFO - " in line else line
+            return True
+        return False
+
     def _handle_line(self, line: str) -> None:
         if not line:
             return
@@ -1251,8 +1284,8 @@ class AppController(QObject):
                     self._downloaded_count = int(event.get("count", self._downloaded_count))
                     if self._run_mode != "batch" and self._primary_limit:
                         self._progress_value = min(self._primary_limit, self._downloaded_count)
-                    self._stage_name = "Загрузка изображений"
-                    self._stage_done = self._stage_total = 0
+                    if not self._stage_total:
+                        self._stage_name = "Загрузка изображений"
                 elif etype == "primary-count":
                     self._primary_count = int(event.get("count", 0))
                 elif etype in ("page-progress", "scan-summary"):
@@ -1273,7 +1306,16 @@ class AppController(QObject):
                     self._stage_name = "Восстановление каруселей"
                     self._stage_done = int(event.get("done", 0))
                     self._stage_total = int(event.get("total", 0))
-                self._status_text = f"Скачано: {self._downloaded_count} · Пропущено: {self._skipped_count} · API: {self._api_items_count}"
+                stage_label = self._stage_name
+                if self._stage_total:
+                    stage_label += f" ({self._stage_done}/{self._stage_total})"
+                elif self._page_count:
+                    stage_label += f" · стр. {self._page_count}"
+                self._current_operation = self._format_operation_label(stage_label)
+                if etype == "stage-progress" and self._stage_total:
+                    self._status_text = f"{self._stage_name}: {self._stage_done} из {self._stage_total}"
+                else:
+                    self._status_text = f"Страница {self._page_count or 1} · скачано {self._downloaded_count}, пропущено {self._skipped_count}"
                 if self._primary_limit and self._downloaded_count >= 5 and self._run_mode == "single":
                     remaining = max(0, self._primary_limit - self._downloaded_count)
                     self._eta_text = f"~{_format_eta(remaining * (time.monotonic() - self._run_started_at) / self._downloaded_count)}" if remaining else ""
@@ -1294,12 +1336,18 @@ class AppController(QObject):
                 self._progress_indeterminate = False
                 self._progress_max = max(1.0, float(event.get("total", 1)))
                 self._progress_value = float(event.get("packed", 0))
+                self._stage_name = "Упаковка ZIP"
+                self._stage_done = int(self._progress_value)
+                self._stage_total = int(self._progress_max)
                 self._status_text = f"Упаковка ZIP: {int(self._progress_value)}/{int(self._progress_max)}"
                 self.runStateChanged.emit()
             return
         self.logModel.append(line)
+        changed = self._update_stage_from_log(line)
         if self.logModel.classify(line) == "error":
             self._error_count += 1
+            changed = True
+        if changed:
             self.runStateChanged.emit()
 
     @Slot(int, QProcess.ExitStatus)
