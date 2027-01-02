@@ -24,6 +24,7 @@ from core.civitai_url import parse_civitai_model_url
 from core.blocklist import BlocklistConfig, MALE_STRICT_CATEGORY
 from core.contracts import FilterPolicy, JobSpec
 from core.downloader_args import build_downloader_args
+from core.filter_preview import evaluate_filter_preview
 from core.http_security import CivitaiApiRedirectHandler
 from core.gui_shortcuts import install_shortcuts
 from core.settings_store import load_settings, save_settings
@@ -459,6 +460,7 @@ class CivitaiGui:
         self.repair_button.pack(side="left", padx=(0, 8))
         self.batch_button = ttk.Button(actions, text="Пакетная загрузка…", command=self._open_batch)
         self.batch_button.pack(side="left", padx=(0, 8))
+        ttk.Button(actions, text="Проверить фильтры…", command=self._open_filter_preview).pack(side="left", padx=(0, 8))
         ttk.Button(actions, text="Открыть папку", command=self._open_output).pack(side="right")
         ttk.Button(actions, text="Клавиши · F1", command=self._shortcut_help).pack(side="right", padx=(0, 8))
         progress = ttk.Frame(footer)
@@ -822,6 +824,84 @@ class CivitaiGui:
                             ("done", 1 if failures else 0, None, f"Пакет завершён. Ошибок моделей: {failures}."))
         except Exception as error:
             self.events.put(("error", f"Пакетная загрузка: {error}"))
+
+    def _open_filter_preview(self) -> None:
+        try:
+            job = self._build_job()
+        except (ValueError, OSError) as error:
+            messagebox.showerror("Проверка фильтров", str(error), parent=self.root)
+            return
+        win = tk.Toplevel(self.root)
+        win.title("Предварительная проверка фильтров (без скачивания)")
+        win.transient(self.root)
+        win.grab_set()
+        frame = ttk.Frame(win, padding=12)
+        frame.pack(fill="both", expand=True)
+        status_var = tk.StringVar(value="Запрашиваю до 100 кандидатов из Civitai API…")
+        ttk.Label(frame, textvariable=status_var, wraplength=540).pack(anchor="w", pady=(0, 8))
+        summary_var = tk.StringVar(value="")
+        ttk.Label(frame, textvariable=summary_var, wraplength=540, justify="left").pack(anchor="w")
+
+        cat_path, flat_path = self._blocklist_paths()
+        terms = BlocklistConfig.load(cat_path, fallback_flat_path=flat_path).active_terms() if job.filter_policy.skip_prompt_blacklist else []
+        blocklist = AuthorBlocklist(job.filter_policy.blocked_authors) if job.filter_policy.blocked_authors else None
+        api_key = self.api_key_var.get().strip()
+        cancelled = {"flag": False}
+
+        def worker() -> None:
+            import urllib.parse
+            params: dict[str, str | int] = {
+                "limit": 100,
+                "sort": job.sort,
+                "period": job.period,
+                "type": "image",
+                "withMeta": "true",
+            }
+            if job.version_id:
+                params["modelVersionId"] = job.version_id
+            else:
+                params["modelId"] = job.model_id
+            if job.filter_policy.browsing_levels:
+                params["browsingLevel"] = sum(job.filter_policy.browsing_levels)
+            url = "https://civitai.com/api/v1/images?" + urllib.parse.urlencode(params)
+            req = urllib.request.Request(url, headers={"User-Agent": "CivitaiGalleryDownloader/1.0"})
+            if api_key:
+                req.add_header("Authorization", f"Bearer {api_key}")
+            try:
+                opener = urllib.request.build_opener(CivitaiApiRedirectHandler())
+                with opener.open(req, timeout=15) as resp:
+                    payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+                if cancelled["flag"]:
+                    return
+                items = payload.get("items") or []
+                report = evaluate_filter_preview(
+                    items,
+                    policy=job.filter_policy,
+                    prompt_blacklist_terms=terms,
+                    author_blocklist=blocklist,
+                    max_candidates=100,
+                )
+                lines = [
+                    f"Проверено кандидатов: {report.total_candidates}",
+                    f"Прошли фильтры: {report.passed}",
+                    f"Отсеяно: {report.rejected} (пересечений правил: {report.overlapping_rejections})",
+                    f"Без метаданных (unknown prompt): {report.unknown_metadata_count}",
+                    f"Наиболее ограничивающий фильтр: {report.most_restrictive_filter or 'нет'}",
+                    f"Причины отсева: {report.reasons or 'нет'}",
+                    "",
+                    report.disclaimer,
+                ]
+                def apply() -> None:
+                    status_var.set("Проверка завершена (файлы не скачивались, лимиты и история не изменены).")
+                    summary_var.set("\n".join(lines))
+                self.root.after(0, apply)
+            except Exception as exc:
+                msg = str(exc)
+                self.root.after(0, lambda: status_var.set(f"Ошибка проверки: {msg}"))
+
+        win.protocol("WM_DELETE_WINDOW", lambda: (cancelled.__setitem__("flag", True), win.destroy()))
+        ttk.Button(frame, text="Закрыть", command=lambda: (cancelled.__setitem__("flag", True), win.destroy())).pack(anchor="e", pady=(10, 0))
+        threading.Thread(target=worker, daemon=True).start()
 
     def _build_job(self, repair: bool = False) -> JobSpec:
         try:
