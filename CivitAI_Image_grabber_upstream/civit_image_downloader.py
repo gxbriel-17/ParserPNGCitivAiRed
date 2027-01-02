@@ -3140,27 +3140,8 @@ class CivitaiDownloader:
 
     async def _run_model_id_download(self, model_id: str, target_dir: str, parent_result_key: str) -> int:
         """Traverse the model gallery once, across all versions in API sort order."""
-        params = {
-            "modelId": model_id,
-            "sort": self.args.gallery_sort,
-            "period": self.args.gallery_period,
-            "type": "image",
-            "withMeta": "true",
-        }
-        browsing_level = self._gallery_browsing_level()
-        if browsing_level is not None:
-            params["browsingLevel"] = browsing_level
-        elif self.args.gallery_nsfw != "Account":
-            params["nsfw"] = self.args.gallery_nsfw
-        if self.args.gallery_base_models:
-            params["baseModels"] = self.args.gallery_base_models
-        if self.args.gallery_username:
-            params["username"] = self.args.gallery_username
-        if self.args.gallery_tag_ids:
-            tag_ids = [tag.strip() for tag in self.args.gallery_tag_ids.split(",") if tag.strip()]
-            if not all(tag.isdigit() for tag in tag_ids):
-                raise ValueError("Gallery tag filters must be numeric Civitai tag IDs.")
-            params["tags"] = ",".join(tag_ids)
+        from core.gallery_query import gallery_query
+        params = gallery_query(self.args, model_id=model_id, browsing_level=self._gallery_browsing_level())
         if getattr(self.args, "preview_filters", False):
             return await self._preview_gallery_filters(self._image_api_url(**params), parent_result_key)
         audit_count = await self._verify_local_gallery_posts(target_dir, parent_result_key)
@@ -3891,25 +3872,9 @@ class CivitaiDownloader:
                      elif idt == 'modelVersion':
                          custom_name = self._clean_path_component(self.args.folder_name) if getattr(self.args, "folder_name", None) else f"modelVersion_{ident}"
                          target_dir = os.path.join(option_folder, custom_name)
-                         gallery_params = {
-                             "modelVersionId": ident,
-                             "sort": self.args.gallery_sort,
-                             "period": self.args.gallery_period,
-                             "type": "image",
-                             "withMeta": "true",
-                         }
-                         browsing_level = self._gallery_browsing_level()
-                         if browsing_level is not None:
-                             gallery_params["browsingLevel"] = browsing_level
-                         elif self.args.gallery_nsfw != "Account":
-                             gallery_params["nsfw"] = self.args.gallery_nsfw
-                         if self.args.gallery_base_models: gallery_params["baseModels"] = self.args.gallery_base_models
-                         if self.args.gallery_username: gallery_params["username"] = self.args.gallery_username
-                         if self.args.gallery_tag_ids:
-                             tag_ids = [tag.strip() for tag in self.args.gallery_tag_ids.split(",") if tag.strip()]
-                             if not all(tag.isdigit() for tag in tag_ids):
-                                 raise ValueError("Gallery tag filters must be numeric Civitai tag IDs.")
-                             gallery_params["tags"] = ",".join(tag_ids)
+                         from core.gallery_query import gallery_query
+                         gallery_params = gallery_query(self.args, version_id=ident,
+                                                        browsing_level=self._gallery_browsing_level())
                          url = self._image_api_url(**gallery_params)
                          # Apply filter tags for Mode 4 if provided
                          if filter_tags:
