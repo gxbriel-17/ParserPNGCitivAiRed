@@ -49,10 +49,10 @@ ScrollView {
         AppComboBox {
             Layout.fillWidth: true
             model: ["Общая галерея", "Равномерно по версиям", "Сначала новые версии"]
-            currentIndex: Math.max(0, model.indexOf(controller.versionDistribution))
-            onActivated: controller.versionDistribution = currentText
+            currentIndex: Math.max(0, model.indexOf(controller.batchVersionDistribution))
+            onActivated: controller.batchVersionDistribution = currentText
         }
-        Text { text: "Выбор применяется также к одиночной загрузке."; color: Theme.textSecondary; font.family: Theme.fontFamily }
+        Text { text: "Порядок пакета сохраняется отдельно от одиночной загрузки."; color: Theme.textSecondary; font.family: Theme.fontFamily }
     }
 
     // Step 1: Folders & Links

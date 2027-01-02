@@ -89,9 +89,15 @@ ColumnLayout {
                 spacing: Theme.sp8
                 AppButton {
                     text: "Проверить фильтры"
-                    tooltipText: "Проверить до 50 изображений без скачивания."
+                    tooltipText: "Проверить выборку без скачивания. Результат не гарантирует состав всей галереи."
                     enabled: !controller.running && controller.urlValid
                     onClicked: controller.previewFilters()
+                }
+                AppComboBox {
+                    model: ["25", "50", "100"]
+                    currentIndex: Math.max(0, model.indexOf(String(controller.previewSampleSize)))
+                    onActivated: controller.previewSampleSize = Number(currentText)
+                    tooltipText: "Размер выборки для проверки фильтров"
                 }
                 AppButton {
                     text: "Обновить коллекцию"
@@ -125,8 +131,23 @@ ColumnLayout {
                 AppTextField {
                     id: tagNameField
                     Layout.fillWidth: true
-                    placeholderText: "Название тега, например anime"
+                    placeholderText: "Названия или ID, например #anime #portrait"
                     onTextEdited: page.tagMatches = controller.findImageTags(text)
+                    onAccepted: addTextTags()
+                    function addTextTags() {
+                        let error = controller.addImageTagText(text)
+                        if (error.length) tagError.text = error
+                        else {
+                            tagError.text = ""
+                            clear()
+                            page.tagMatches = []
+                        }
+                    }
+                }
+                AppButton {
+                    text: "Добавить точные"
+                    enabled: tagNameField.text.trim().length > 0
+                    onClicked: tagNameField.addTextTags()
                 }
                 AppButton {
                     text: controller.tagCatalogBusy ? "Обновление…" : "Расширить справочник"
@@ -134,6 +155,13 @@ ColumnLayout {
                     tooltipText: "Добавить теги из следующих страниц публичной галереи"
                     onClicked: controller.refreshImageTags()
                 }
+            }
+            Text {
+                id: tagError
+                visible: text.length > 0
+                color: Theme.danger
+                wrapMode: Text.Wrap
+                Layout.fillWidth: true
             }
             Connections {
                 target: controller
@@ -219,6 +247,37 @@ ColumnLayout {
                 placeholderText: "ID тегов через пробел или запятую"
                 text: controller.globalTags
                 onTextEdited: controller.globalTags = text
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                AppTextField {
+                    id: queryName
+                    Layout.fillWidth: true
+                    placeholderText: "Имя для сохранения запроса"
+                }
+                AppButton {
+                    text: "Сохранить запрос"
+                    enabled: queryName.text.trim().length > 0 && controller.selectedImageTags.length > 0
+                    onClicked: controller.saveTagQuery(queryName.text)
+                }
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                AppComboBox {
+                    id: savedQuery
+                    Layout.fillWidth: true
+                    model: controller.tagQueryNames
+                }
+                AppButton {
+                    text: "Применить"
+                    enabled: savedQuery.currentIndex >= 0
+                    onClicked: controller.applyTagQuery(savedQuery.currentText)
+                }
+                AppButton {
+                    text: "Удалить"
+                    enabled: savedQuery.currentIndex >= 0
+                    onClicked: controller.removeTagQuery(savedQuery.currentText)
+                }
             }
             Text {
                 Layout.fillWidth: true

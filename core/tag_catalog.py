@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -52,17 +53,20 @@ def search_catalog(tags, query, limit=8):
     return [{"id": ident, "name": name} for ident, name in matches[:limit]]
 
 
-def save_catalog(path, tags, cursor):
+def save_catalog(path, tags, cursor, browsing_level=1):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_suffix(".tmp")
-    temp.write_text(json.dumps({"tags": tags, "cursor": cursor}, ensure_ascii=False), encoding="utf-8")
+    temp.write_text(json.dumps({"tags": tags, "cursor": cursor, "browsing_level": browsing_level}, ensure_ascii=False), encoding="utf-8")
     os.replace(temp, path)
 
 
-def load_cursor(path):
+def load_cursor(path, browsing_level=1):
     try:
-        return str(json.loads(Path(path).read_text(encoding="utf-8")).get("cursor") or "")
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        if data.get("browsing_level", 1) != browsing_level:
+            return ""
+        return str(data.get("cursor") or "")
     except (OSError, ValueError, AttributeError):
         return ""
 
@@ -108,3 +112,25 @@ def fetch_tag_sample(cursor="", api_key="", pages=3, browsing_level=1):
         if page < count - 1:
             time.sleep(1)
     return found, cursor, ""
+
+
+def resolve_tag_text(tags, text):
+    """Resolve exact, unambiguous image-tag names and explicit numeric IDs."""
+    text = text.strip()
+    if not text:
+        return [], []
+    parts = [part.strip() for part in text.split("#") if part.strip()] if "#" in text else [text]
+    by_name = {}
+    for ident, name in tags.items():
+        by_name.setdefault(name.casefold(), []).append(ident)
+    ids, unresolved = [], []
+    for part in parts:
+        if part.isascii() and part.isdigit() and int(part) > 0:
+            candidates = [str(int(part))]
+        else:
+            candidates = by_name.get(part.casefold(), [])
+        if len(candidates) != 1:
+            unresolved.append(part)
+        elif candidates[0] not in ids:
+            ids.append(candidates[0])
+    return ids, unresolved

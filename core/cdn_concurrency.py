@@ -10,6 +10,8 @@ class CdnConcurrency:
         self.adaptive = adaptive
         self.limit = min(4, self.maximum) if adaptive else self.maximum
         self.active = 0
+        self.successes = 0
+        self.failures = 0
         self.streak = 0
         self.paused_until = 0.0
         self.condition = asyncio.Condition()
@@ -34,7 +36,12 @@ class CdnConcurrency:
                 self.active -= 1
                 self.condition.notify_all()
 
+    def snapshot(self):
+        return {"workers": self.limit, "active": self.active, "successes": self.successes,
+                "failures": self.failures, "pause_seconds": max(0, round(self.paused_until - monotonic()))}
+
     async def success(self):
+        self.successes += 1
         if not self.adaptive:
             return
         async with self.condition:
@@ -45,6 +52,7 @@ class CdnConcurrency:
                 self.condition.notify_all()
 
     async def failure(self, retry_after=None):
+        self.failures += 1
         if not self.adaptive:
             return
         async with self.condition:

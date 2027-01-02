@@ -137,6 +137,13 @@ Rectangle {
                 font.pixelSize: Theme.fontBody
             }
         }
+        Text {
+            visible: controller.running && controller.cdnStatus.length > 0
+            text: controller.cdnStatus
+            color: Theme.textSecondary
+            font.family: Theme.fontFamily
+            font.pixelSize: Theme.fontCaption
+        }
         RowLayout {
             visible: controller.running || controller.currentOperation !== "Ожидание"
             Layout.fillWidth: true

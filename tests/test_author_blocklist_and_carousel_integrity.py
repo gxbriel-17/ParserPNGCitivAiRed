@@ -352,6 +352,13 @@ class AuthorBlocklistAndCarouselTests(unittest.TestCase):
                 finally:
                     store_check.close()
 
+                args.repair_post_ids = "20"
+                dl._audited_targets = set()
+                dl._client = FakeClient()
+                batch_sizes.clear()
+                await dl._verify_local_gallery_posts(str(model_dir), "model:123")
+                self.assertEqual(batch_sizes, [1])
+
                 if dl.db_conn:
                     dl.db_conn.close()
 
