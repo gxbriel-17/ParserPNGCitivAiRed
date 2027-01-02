@@ -8,6 +8,7 @@ ColumnLayout {
     id: page
     property bool advancedOpen: false
     property bool globalSearchOpen: false
+    property var tagMatches: []
     property bool showApiKey: false
     signal openFilters()
     signal openBatch()
@@ -516,7 +517,7 @@ ColumnLayout {
                 SectionHeader {
                     Layout.fillWidth: true
                     title: "Глобальный поиск по тегам"
-                    subtitle: "Поиск по ID тегов во всех галереях."
+                    subtitle: "Поиск по названиям из локального справочника или по ID."
                 }
                 AppButton {
                     variant: "ghost"
@@ -528,8 +529,61 @@ ColumnLayout {
                 visible: page.globalSearchOpen
                 Layout.fillWidth: true
                 AppTextField {
+                    id: tagNameField
                     Layout.fillWidth: true
-                    placeholderText: "ID тегов через пробел или запятую"
+                    placeholderText: "Название тега, например anime"
+                    onTextEdited: page.tagMatches = controller.findImageTags(text)
+                }
+                AppButton {
+                    text: controller.tagCatalogBusy ? "Обновление…" : "Расширить справочник"
+                    enabled: !controller.tagCatalogBusy
+                    tooltipText: "Добавить теги из следующих страниц публичной галереи"
+                    onClicked: controller.refreshImageTags()
+                }
+            }
+            Connections {
+                target: controller
+                function onTagCatalogChanged() {
+                    page.tagMatches = controller.findImageTags(tagNameField.text)
+                }
+            }
+            ColumnLayout {
+                visible: page.globalSearchOpen && page.tagMatches.length > 0
+                Layout.fillWidth: true
+                spacing: Theme.sp4
+                Repeater {
+                    model: page.tagMatches
+                    delegate: RowLayout {
+                        required property var modelData
+                        Layout.fillWidth: true
+                        Text {
+                            Layout.fillWidth: true
+                            text: modelData.name + "  ·  #" + modelData.id
+                            color: Theme.textPrimary
+                            font.family: Theme.fontFamily
+                            elide: Text.ElideRight
+                        }
+                        AppButton {
+                            text: "Добавить"
+                            onClicked: controller.addImageTag(modelData.id)
+                        }
+                    }
+                }
+            }
+            Text {
+                visible: page.globalSearchOpen
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                text: "Справочник содержит теги из просмотренных публичных изображений. Совпадения могут быть неполными. Добавьте нужные ID в список ниже."
+                color: Theme.textSecondary
+                font.family: Theme.fontFamily
+            }
+            RowLayout {
+                visible: page.globalSearchOpen
+                Layout.fillWidth: true
+                AppTextField {
+                    Layout.fillWidth: true
+                    placeholderText: "ID выбранных тегов через пробел или запятую"
                     text: controller.globalTags
                     onTextEdited: controller.globalTags = text
                 }

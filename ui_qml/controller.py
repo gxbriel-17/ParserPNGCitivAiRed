@@ -80,6 +80,8 @@ def _format_eta(seconds: float) -> str:
 
 
 class AppController(QObject):
+    tagCatalogChanged = Signal()
+    tagCatalogReady = Signal(object)
     collectionsChanged = Signal()
     collectionsReady = Signal(object)
     storageChanged = Signal()
@@ -96,6 +98,11 @@ class AppController(QObject):
         self._settings_path = settings_path or resolve_settings_path()
         legacy = LEGACY_SETTINGS if self._settings_path != LEGACY_SETTINGS else None
         self._settings = load_settings(self._settings_path, legacy)
+        from core.tag_catalog import load_catalog
+        self._tag_catalog_path = self._settings_path.parent / "image_tag_catalog.json"
+        self._tag_catalog = load_catalog(self._tag_catalog_path)
+        self._tag_catalog_busy = False
+        self.tagCatalogReady.connect(self._on_tag_catalog_ready)
         self._collections = []
         self._collections_generation = 0
         self.collectionsReady.connect(self._on_collections_ready)
@@ -1394,6 +1401,61 @@ class AppController(QObject):
         self._stdout_buf = ""
         self._process = proc
         proc.start(program, args)
+
+    @Property(bool, notify=tagCatalogChanged)
+    def tagCatalogBusy(self):
+        return self._tag_catalog_busy
+
+    @Slot(str, result="QVariantList")
+    def findImageTags(self, query):
+        from core.tag_catalog import search_catalog
+        return search_catalog(self._tag_catalog, query)
+
+    @Slot(str)
+    def addImageTag(self, ident):
+        from core.tag_search import tag_ids
+        if ident not in self._tag_catalog:
+            return
+        try:
+            ids = tag_ids(self._global_tags) if self._global_tags.strip() else []
+        except ValueError:
+            self.toastRequested.emit("Сначала исправьте список ID тегов.", "error")
+            return
+        if ident not in ids:
+            self.globalTags = ", ".join(ids + [ident])
+
+    @Slot()
+    def refreshImageTags(self):
+        if self._tag_catalog_busy:
+            return
+        from core.tag_catalog import load_cursor, fetch_tag_sample
+        cursor = load_cursor(self._tag_catalog_path)
+        key = self._api_key.strip()
+        self._tag_catalog_busy = True
+        self.tagCatalogChanged.emit()
+
+        def worker():
+            try:
+                result = fetch_tag_sample(cursor, key)
+            except Exception:
+                result = ({}, cursor, "Не удалось обновить справочник тегов.")
+            self.tagCatalogReady.emit(result)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    @Slot(object)
+    def _on_tag_catalog_ready(self, result):
+        from core.tag_catalog import save_catalog
+        found, cursor, error = result
+        self._tag_catalog_busy = False
+        self._tag_catalog.update(found)
+        try:
+            save_catalog(self._tag_catalog_path, self._tag_catalog, cursor)
+        except OSError:
+            error = "Не удалось сохранить справочник на диск."
+        self.tagCatalogChanged.emit()
+        self.toastRequested.emit(error or f"Справочник дополнен. Всего тегов: {len(self._tag_catalog)}.",
+                                 "error" if error else "success")
 
     @Slot()
     def startGlobalTagSearch(self):
