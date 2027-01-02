@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
+from .durable_json import recover_json
 
 
 SETTINGS_SCHEMA_VERSION = 1
@@ -137,20 +138,19 @@ def save_settings(path: Path, settings: dict) -> dict:
             temp_path.unlink()
 
 
-def load_settings(path: Path, legacy_path: Path | None = None) -> dict:
+def load_settings(path: Path, legacy_path: Path | None = None, *, warnings: list[str] | None = None) -> dict:
     """Load settings, migrate legacy location, and preserve malformed data for diagnosis."""
-    source = path if path.exists() else legacy_path if legacy_path and legacy_path.exists() else None
+    warnings = warnings if warnings is not None else []
+    source = path if path.exists() or path.with_name(path.name + ".bak").exists() else legacy_path if legacy_path and legacy_path.exists() else None
     if source is None:
         return {}
     try:
-        raw = json.loads(source.read_text(encoding="utf-8"))
-        validated = _validate_settings(raw)
-        if source != path or raw != validated:
+        validated = recover_json(source, _validate_settings, warnings)
+        if validated is None:
+            return {}
+        if source != path:
             save_settings(path, validated)
         return validated
-    except (OSError, UnicodeError, json.JSONDecodeError, ValueError):
-        try:
-            _backup(source, f"corrupt-{time.time_ns()}")
-        except OSError:
-            pass
+    except (OSError, UnicodeError, ValueError, TypeError) as error:
+        warnings.append(f"Настройки не восстановлены: {error}")
         return {}

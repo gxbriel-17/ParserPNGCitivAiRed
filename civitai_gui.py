@@ -19,11 +19,13 @@ from urllib.parse import unquote, urlparse
 from core.author_blocklist import AuthorBlocklist
 from core.batch_download import (batch_folder, count_images, discover_urls, load_manifest,
                                  parse_urls, rename_legacy_folder, save_manifest,
-                                 source_folder_names, validate_destination, image_snapshot, batch_record_valid)
+                                 source_folder_names, validate_destination, image_snapshot, batch_record_valid,
+                                 inspect_recovery_folder)
 from core.civitai_url import parse_civitai_model_url
 from core.blocklist import BlocklistConfig, MALE_STRICT_CATEGORY
 from core.contracts import FilterPolicy, JobSpec
 from core.downloader_args import build_downloader_args
+from core.disk_budget import estimate_space
 from core.http_security import CivitaiApiRedirectHandler
 from core.gui_shortcuts import install_shortcuts
 from core.gui_theme import install_rounded_elements, make_icons
@@ -138,6 +140,7 @@ class CivitaiGui:
         screen_height = self.root.winfo_screenheight()
         default_w = min(1440, max(960, screen_width - 40))
         default_h = min(880, max(680, screen_height - 50))
+        self._recovery_warnings = []
         self.settings = self._load_settings()
         saved_geom = str(self.settings.get("window_geometry", "")).strip()
         if re.fullmatch(r"\d{3,4}x\d{3,4}(?:[+-]\d+[+-]\d+)?", saved_geom):
@@ -200,6 +203,9 @@ class CivitaiGui:
         self.progress_text_var = tk.StringVar(value="Ожидание запуска")
 
         self._build_ui()
+        if self._recovery_warnings:
+            self.root.after(300, lambda: messagebox.showwarning("Восстановление настроек",
+                "\n".join(self._recovery_warnings), parent=self.root))
         self._log_search_term = ""
         self._log_search_position = "1.0"
         install_shortcuts(self.root, {
@@ -212,7 +218,7 @@ class CivitaiGui:
 
     def _load_settings(self) -> dict:
         legacy_path = LEGACY_SETTINGS if SETTINGS != LEGACY_SETTINGS else None
-        return load_settings(SETTINGS, legacy_path)
+        return load_settings(SETTINGS, legacy_path, warnings=self._recovery_warnings)
 
     def _save_settings(self) -> bool:
         self.settings.update({
@@ -729,6 +735,7 @@ class CivitaiGui:
         self.batch_button = ttk.Button(actions, text="Пакетная загрузка…", command=self._open_batch)
         self.batch_button.pack(side="left", padx=(0, 8))
         ttk.Button(actions, text="Открыть папку", command=self._open_output).pack(side="right")
+        ttk.Button(actions, text="Оценить место…", command=self._estimate_space).pack(side="right", padx=(0, 6))
         ttk.Button(actions, text="Клавиши · F1", command=self._shortcut_help).pack(side="right", padx=(0, 8))
 
         progress = ttk.Frame(footer, style="Footer.TFrame")
@@ -897,6 +904,33 @@ class CivitaiGui:
         except ValueError:
             self.folder_preview_var.set(f"Изображения: Model_ID_Search\\{folder_name}")
 
+    def _estimate_space(self) -> None:
+        try:
+            folder = Path(self.output_var.get().strip() or APP_DIR / "downloads")
+            limit = max(0, int(self.limit_var.get() or 0))
+            workers = max(1, int(self.workers_var.get()))
+            zip_enabled = self.create_zip_var.get()
+        except (ValueError, tk.TclError):
+            messagebox.showwarning("Оценка места", "Проверь лимит и число потоков.", parent=self.root)
+            return
+
+        def worker():
+            try:
+                result = estimate_space(folder, limit, workers, zip_enabled,
+                                        REPO_DIR / "tracking_database.sqlite")
+                def size(value):
+                    return f"{value / (1024 ** 3):.2f} ГиБ" if value is not None else "неизвестно"
+                message = (f"Свободно: {size(result['free'])}\n"
+                           f"Основные файлы: {size(result['primary'])}\n"
+                           f"Временные файлы: {size(result['temporary'])}\n"
+                           f"ZIP: {size(result['zip']) if zip_enabled else 'отключён'}\n"
+                           f"Карусели: объём неизвестен.\n"
+                           f"Оценка по последним файлам: {result['sample']}. Фактический объём может отличаться.")
+                self.events.put(("disk-estimate", message))
+            except (OSError, ValueError, sqlite3.Error) as error:
+                self.events.put(("disk-estimate", f"Не удалось оценить место: {error}"))
+        threading.Thread(target=worker, daemon=True).start()
+
     def _update_start_button_text(self, *_: object) -> None:
         if hasattr(self, "start_button"):
             label = "Скачать галерею и создать ZIP" if self.create_zip_var.get() else "Скачать галерею"
@@ -993,7 +1027,21 @@ class CivitaiGui:
                 cap = int(limit.get())
                 if not 0 <= cap <= 100000:
                     raise ValueError("Лимит должен быть от 0 до 100000.")
-                manifest = load_manifest(dest)
+                recovery_warnings = []
+                try:
+                    manifest = load_manifest(dest, warnings=recovery_warnings)
+                except ValueError as error:
+                    if not messagebox.askyesno("Восстановление пакета",
+                            f"{error}\n\nСоздать новый журнал для повторной проверки файлов? "
+                            "Существующие изображения останутся на месте. Завершённость моделей неизвестна.",
+                            parent=win):
+                        return
+                    from core.batch_download import quarantine_corrupt_manifest
+                    quarantine_corrupt_manifest(dest)
+                    manifest = {"version": 1, "completed": {}, "in_progress": {},
+                                "recovery": "unverified"}
+                if recovery_warnings:
+                    messagebox.showwarning("Восстановление пакета", "\n".join(recovery_warnings), parent=win)
                 folder_names = source_folder_names(Path(source.get()).expanduser())
                 previous = self.url_var.get()
                 try:
@@ -1073,6 +1121,13 @@ class CivitaiGui:
     def _run_batch(self, job, plan, dest, manifest, api_key, folder_names=None) -> None:
         try:
             dest.mkdir(parents=True, exist_ok=True)
+            # Persist the exact parameter fingerprints without credentials.
+            manifest["plan"] = [
+                {"model_id": mid, "version_id": vid, "url": url,
+                 "fingerprint": replace(job, model_id=mid, version_id=vid, source_url=url).canonical_hash(),
+                 "primary_limit": job.image_limit}
+                for mid, vid, url in plan
+            ]
             save_manifest(dest, manifest)
             environment = os.environ.copy()
             environment.pop("CIVITAI_API_KEY", None)
@@ -1101,8 +1156,14 @@ class CivitaiGui:
                     continue
                 existing = count_images(folder)
                 progress = manifest.setdefault("in_progress", {})
+                if manifest.get("recovery") == "unverified" and key not in progress:
+                    evidence = inspect_recovery_folder(dest, folder)
+                    progress[key] = {"primary": 0, **evidence}
+                    self.events.put(("log", f"Модель {model_id}: проверено файлов {evidence['verified_files']}; "
+                                     "число основных кадров до сбоя неизвестно."))
                 # Legacy partial downloads have no separate primary-frame count.
-                primary_before = int(progress.get(key, {}).get("primary", existing))
+                primary_before = int(progress.get(key, {}).get(
+                    "primary", 0 if manifest.get("recovery") == "unverified" else existing))
                 if completed:
                     # A legacy or damaged completion record must be rechecked.
                     manifest["completed"].pop(key, None)
@@ -1124,7 +1185,8 @@ class CivitaiGui:
                 self.events.put(("batch-status", number, len(plan), model_id, existing))
                 if self.cancel_requested:
                     break
-                progress[key] = {"primary": primary_before}
+                progress[key] = {"primary": primary_before, "folder": folder.relative_to(dest).as_posix(),
+                                 "primary_limit": job.image_limit}
                 save_manifest(dest, manifest)
                 last_save = time.monotonic()
                 self.process = subprocess.Popen([str(PYTHON), "-u", str(DOWNLOADER), *args],
@@ -1988,6 +2050,8 @@ class CivitaiGui:
                 event = self.events.get_nowait()
                 if event[0] == "log":
                     self._append_log(event[1])
+                elif event[0] == "disk-estimate":
+                    messagebox.showinfo("Оценка места", event[1], parent=self.root)
                 elif event[0] == "status":
                     self.status_var.set(event[1])
                 elif event[0] == "batch-status":

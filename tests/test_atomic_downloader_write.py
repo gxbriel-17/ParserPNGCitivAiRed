@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import logging
 import sys
 import tempfile
@@ -8,6 +9,7 @@ import threading
 import unittest
 from pathlib import Path
 from types import MethodType
+from unittest.mock import patch
 
 
 ENGINE_DIR = Path(__file__).resolve().parents[1] / "CivitAI_Image_grabber_upstream"
@@ -84,6 +86,23 @@ class AtomicDownloaderWriteTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("recognized image format", reason)
             self.assertIsNone(path)
             self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    async def test_disk_full_preserves_existing_files_and_stops_new_writes(self):
+        from image_fixtures import PNG
+        downloader = self.make_downloader(_Response(PNG, "image/png"))
+        with tempfile.TemporaryDirectory() as tmp:
+            old = Path(tmp) / "41.png.part"
+            old.write_bytes(b"user file")
+            with patch("civit_image_downloader.aiofiles.open", side_effect=OSError(errno.ENOSPC, "full")):
+                success, _, reason = await downloader.download_image(
+                    {"id": 41, "url": "https://image.civitai.com/test.png"}, tmp)
+            self.assertFalse(success)
+            self.assertIn("места", reason)
+            self.assertEqual(old.read_bytes(), b"user file")
+            self.assertEqual(list(Path(tmp).iterdir()), [old])
+            success, _, _ = await downloader.download_image(
+                {"id": 42, "url": "https://image.civitai.com/test.png"}, tmp)
+            self.assertFalse(success)
 
 
 if __name__ == "__main__":

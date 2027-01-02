@@ -7,9 +7,11 @@ import os
 import re
 import sqlite3
 import time
+from contextlib import closing
 from pathlib import Path
 
 from core.civitai_url import parse_civitai_model_url
+from core.durable_json import recover_json, save_with_backup
 
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".avif", ".gif"}
 
@@ -122,11 +124,7 @@ def count_images(folder: Path) -> int:
     return sum(1 for path in folder.rglob("*") if path.is_file() and path.suffix.lower() in IMAGE_SUFFIXES)
 
 
-def load_manifest(destination: Path) -> dict:
-    path = destination / ".civitai-batch.json"
-    if not path.exists():
-        return {"version": 1, "completed": {}}
-    data = json.loads(path.read_text(encoding="utf-8"))
+def validate_manifest(data) -> dict:
     if not isinstance(data, dict) or data.get("version") != 1 or not isinstance(data.get("completed"), dict):
         raise ValueError("Неверный файл состояния пакетной загрузки.")
     for record in data["completed"].values():
@@ -152,6 +150,12 @@ def load_manifest(destination: Path) -> dict:
     ):
         raise ValueError("Повреждён прогресс пакетной загрузки.")
     return data
+
+
+def load_manifest(destination: Path, *, warnings: list[str] | None = None) -> dict:
+    path = destination / ".civitai-batch.json"
+    data = recover_json(path, validate_manifest, warnings if warnings is not None else [])
+    return data if data is not None else {"version": 1, "completed": {}}
 
 
 def quarantine_corrupt_manifest(destination: Path) -> Path | None:
@@ -193,9 +197,33 @@ def batch_record_valid(folder: Path, record: dict) -> bool:
         return False
 
 
+def inspect_recovery_folder(destination: Path, folder: Path) -> dict:
+    """Read-only evidence for recovery. File counts cannot establish primary quota."""
+    from core.validator import validate_image_file
+    folder = folder.resolve()
+    verified = 0
+    if folder.is_dir():
+        for path in folder.rglob("*"):
+            if path.is_file() and path.suffix.lower() in IMAGE_SUFFIXES:
+                valid, _ = validate_image_file(path)
+                verified += bool(valid)
+    tracked = 0
+    database = destination / ".batch-tracking.sqlite3"
+    if database.is_file():
+        with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
+            columns = {row[1] for row in connection.execute("PRAGMA table_info(tracked_images)")}
+            if "path" in columns:
+                for (raw_path,) in connection.execute("SELECT path FROM tracked_images WHERE path IS NOT NULL"):
+                    try:
+                        path = Path(raw_path).resolve()
+                        path.relative_to(folder)
+                    except (ValueError, OSError):
+                        continue
+                    if path.is_file() and validate_image_file(path)[0]:
+                        tracked += 1
+    return {"verified_files": verified, "tracked_files": tracked, "primary_known": False}
+
+
 def save_manifest(destination: Path, data: dict) -> None:
-    destination.mkdir(parents=True, exist_ok=True)
     path = destination / ".civitai-batch.json"
-    temporary = path.with_suffix(".json.tmp")
-    temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(temporary, path)
+    save_with_backup(path, data, validate_manifest)

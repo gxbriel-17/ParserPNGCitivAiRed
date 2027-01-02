@@ -9,6 +9,7 @@ import hashlib
 import time
 from tqdm import tqdm
 import shutil
+import tempfile
 import filecmp
 import re
 from datetime import datetime
@@ -27,6 +28,7 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 from core.validator import validate_image_file, validate_video_file
+from core.disk_budget import DiskBudget, DiskSpaceError, MAX_IMAGE_BYTES, MAX_VIDEO_BYTES, is_disk_full
 from core.http_security import trusted_url
 from core.gallery_policy import item_matches_gallery_scope
 from core.api_rate_limiter import ApiRateLimiter, ApiRateLimitPaused
@@ -1490,6 +1492,8 @@ class CivitaiDownloader:
 
         try:
             async with self.semaphore:
+                if getattr(self, "_disk_write_error", None):
+                    return False, None, self._disk_write_error
                 client = await self._get_client()
                 async with client.stream("GET", target_url) as response:
                     if 400 <= response.status_code < 500 and response.status_code not in RETRYABLE_STATUS_CODES:
@@ -1497,7 +1501,13 @@ class CivitaiDownloader:
                     response.raise_for_status() # Raises for >=400. Retry logic catches 5xx.
 
                     # Extension Detection
-                    total_size = int(response.headers.get('content-length', 0))
+                    try:
+                        total_size = max(0, int(response.headers.get('content-length', 0)))
+                    except (TypeError, ValueError):
+                        total_size = 0
+                    maximum = MAX_VIDEO_BYTES if is_video else MAX_IMAGE_BYTES
+                    if total_size > maximum:
+                        return False, None, "Response exceeds size limit"
                     content_type = response.headers.get("Content-Type", "").split(";")[0].strip().lower()
                     mapping = { "image/png": ".png", "image/jpeg": ".jpeg", "image/jpg": ".jpeg", "image/webp": ".webp", "image/avif": ".avif", "image/gif": ".gif", "video/mp4": ".mp4", "video/webm": ".webm" }
                     file_extension = mapping.get(content_type)
@@ -1541,21 +1551,33 @@ class CivitaiDownloader:
                     if not final_dir: return False, None, "Invalid final path structure"
 
                     # Write to a same-volume temporary file, validate it, then expose it atomically.
-                    part_path = final_image_path + ".part"
                     progress_bar = tqdm(total=total_size, unit='B', unit_scale=True, desc=f"DL {os.path.basename(final_image_path)}", leave=False, dynamic_ncols=True)
                     downloaded_size = 0
                     try:
                         os.makedirs(final_dir, exist_ok=True)
-                        min_free = max(total_size + 1024 * 1024, 5 * 1024 * 1024)
-                        if shutil.disk_usage(final_dir).free < min_free:
-                            return False, None, "Insufficient disk space"
-                        async with aiofiles.open(part_path, "wb") as file:
-                             for first_chunk in first_chunks:
-                                 await file.write(first_chunk)
-                                 progress_bar.update(len(first_chunk)); downloaded_size += len(first_chunk)
-                             async for chunk in byte_iter:
-                                 await file.write(chunk)
-                                 progress_bar.update(len(chunk)); downloaded_size += len(chunk)
+                        if not hasattr(self, "_disk_budget"):
+                            self._disk_budget = DiskBudget()
+                        folder = Path(final_dir)
+                        with self._disk_budget.allocation(folder, total_size):
+                            with tempfile.NamedTemporaryFile(dir=folder, prefix=f".{filename_base}.",
+                                                             suffix=".part", delete=False) as temporary:
+                                part_path = temporary.name
+                            async with aiofiles.open(part_path, "wb") as file:
+                                next_space_check = 0
+                                async def write_chunk(chunk):
+                                    nonlocal downloaded_size, next_space_check
+                                    if downloaded_size + len(chunk) > maximum:
+                                        raise ValueError("Response exceeds size limit")
+                                    if downloaded_size >= next_space_check:
+                                        self._disk_budget.check_write(folder, len(chunk))
+                                        next_space_check = downloaded_size + 8 * 1024 * 1024
+                                    await file.write(chunk)
+                                    progress_bar.update(len(chunk))
+                                    downloaded_size += len(chunk)
+                                for chunk in first_chunks:
+                                    await write_chunk(chunk)
+                                async for chunk in byte_iter:
+                                    await write_chunk(chunk)
                     finally: progress_bar.close()
 
                     # Final Checks
@@ -1595,7 +1617,9 @@ class CivitaiDownloader:
             return False, None, reason
 
         except OSError as e:
-            reason = f"File system error: {e.__class__.__name__}"
+            reason = ("Недостаточно места. Освободите место и продолжите загрузку."
+                      if is_disk_full(e) else f"Ошибка записи: {e.__class__.__name__}")
+            self._disk_write_error = reason
             self.logger.error(f"FS error DL/write {target_url}: {e}", exc_info=True)
             return False, None, reason
 
@@ -2000,6 +2024,8 @@ class CivitaiDownloader:
                 self._save_gallery_checkpoint(mode_specific_info)
             self.logger.info(f"Scheduled {len(tasks)} image downloads from this API page.")
             await asyncio.gather(*tasks) # Run downloads for this batch
+        if getattr(self, "_disk_write_error", None):
+            raise DiskSpaceError(self._disk_write_error)
         result_entry = self._get_result_entry(parent_result_key, model_id)
         success_delta = self.new_images_downloaded_count - batch_success_before
         skipped_delta = (result_entry.get('skipped_count', 0) if result_entry else 0) - batch_skipped_before

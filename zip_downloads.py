@@ -11,6 +11,7 @@ from pathlib import Path
 from zipfile import ZIP_STORED, ZipFile
 
 from core.validator import validate_image_file
+from core.disk_budget import DiskBudget
 
 
 def _emit_progress(packed: int, total: int) -> None:
@@ -108,6 +109,10 @@ def create_manifest_zip(source: Path, destination: Path, database: Path, target_
         "images": [record for _, record in entries],
     }
     destination.parent.mkdir(parents=True, exist_ok=True)
+    # ZIP_STORED keeps source sizes; include headers and the JSON manifest.
+    estimated = sum(record["size"] + 1024 + len(record["path"].encode("utf-8"))
+                    for _, record in entries) + len(json.dumps(archive_manifest).encode("utf-8"))
+    DiskBudget().check_write(destination.parent, estimated)
     with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=destination.name + ".", suffix=".partial", delete=False) as file:
         temporary = Path(file.name)
     try:
