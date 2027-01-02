@@ -1327,7 +1327,7 @@ class AppController(QObject):
         if updating:
             args = [a for a in args if a not in ("--restart_scan", "--verify_existing_posts")]
             args[args.index("--redownload") + 1] = "2"
-            args.append("--restart_scan")
+            # Completed galleries start at the first page; interrupted ones resume their cursor.
         if job.filter_policy.skip_prompt_blacklist:
             flat_path = self._settings_path.parent / "prompt_blocklist_active.json"
             self.promptModel._persist()
@@ -1480,8 +1480,7 @@ class AppController(QObject):
             args = ["-u", str(DOWNLOADER), *build_downloader_args(job, folder_name=folder.name)]
             if self._batch_updating:
                 args[args.index("--redownload") + 1] = "2"
-                if "--restart_scan" not in args:
-                    args.append("--restart_scan")
+                args = [a for a in args if a != "--restart_scan"]
             if job.filter_policy.skip_prompt_blacklist:
                 flat_path = self._settings_path.parent / "prompt_blocklist_active.json"
                 self.promptModel._persist()

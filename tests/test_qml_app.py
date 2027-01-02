@@ -264,3 +264,18 @@ def test_qml_version_strategy_and_progress_persist(tmp_path: Path, qapp):
     assert restored.versionDistribution == "Сначала новые версии"
     restored._handle_line('GUI_EVENT {"version":1,"type":"version-progress","position":2,"total":4,"name":"v2"}')
     assert "2/4" in restored._status_text
+
+def test_update_reuses_existing_folder_and_keeps_resume(tmp_path: Path, qapp, monkeypatch):
+    ctrl = AppController(settings_path=tmp_path / "settings.json")
+    folder = tmp_path / "Model_ID_Search" / "Example [123]"
+    folder.mkdir(parents=True)
+    ctrl.url = "https://civitai.com/models/123"
+    ctrl.outputDir = str(tmp_path)
+    calls = []
+    monkeypatch.setattr(ctrl, "_start_qprocess", lambda program, args, **kwargs: calls.append(args))
+    ctrl.startCollectionUpdate()
+    assert calls
+    args = calls[0]
+    assert args[args.index("--folder_name") + 1] == folder.name
+    assert args[args.index("--redownload") + 1] == "2"
+    assert "--restart_scan" not in args

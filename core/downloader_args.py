@@ -36,6 +36,8 @@ def build_downloader_args(job: JobSpec, *, folder_name: str, redownload: bool | 
         args += ["--orientation", job.filter_policy.orientation]
     if job.filter_policy.gender != "any":
         args += ["--gender_filter", job.filter_policy.gender]
+        if job.filter_policy.strict_gender:
+            args.append("--strict_gender")
     if job.filter_policy.min_width:
         args += ["--min_width", str(job.filter_policy.min_width)]
     if job.filter_policy.min_height:

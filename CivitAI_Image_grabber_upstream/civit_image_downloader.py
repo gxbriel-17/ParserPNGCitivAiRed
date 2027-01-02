@@ -304,6 +304,7 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--skip_prompt_blacklist", action="store_true", help="Skip prompts containing common unwanted tags such as buzz, futanari, or trap.")
     parser.add_argument("--prompt_blocklist_file", help="JSON array of active prompt blacklist terms.")
     parser.add_argument("--blocked_authors", help="Comma/whitespace-separated blocked author usernames, profile URLs, or numeric IDs.")
+    parser.add_argument("--strict_gender", action="store_true", help="Reject unknown gender prompts when filtering.")
     parser.add_argument("--gender_filter", choices=["any", "female_only", "male_only"], default="any", help="Filter by gender keywords in positive prompt.")
     parser.add_argument("--folder_name", help="Optional custom subfolder name instead of model_<id> or modelVersion_<id>.")
     parser.add_argument("--source_model_id", help="Parent model ID for source information.")
@@ -2179,13 +2180,8 @@ class CivitaiDownloader:
             character_prompt = re.sub(r"(?<!\w)male[\W_]+gaze(?!\w)", " ", prompt_lower)
             if skip_prompt_blacklist and _prompt_contains_any_term(character_prompt, getattr(self, "prompt_blocklist", DEFAULT_PROMPT_BLOCKLIST)):
                 return "Prompt blacklist"
-            female_markers = r"\b(1girl|2girls|3girls|multiple girls|girl|girls|1woman|2women|female|woman|women|lady|ladies|female focus|yuri)\b"
-            male_markers = r"\b(1boy|2boys|3boys|multiple boys|boy|boys|1man|2men|male|man|men|guy|guys|male focus|bara|shota)\b"
-            has_female = bool(re.search(female_markers, character_prompt))
-            has_male = bool(re.search(male_markers, character_prompt))
-            if gender_filter == "female_only" and has_male:
-                return "Gender prompt filter"
-            elif gender_filter == "male_only" and has_female:
+            from core.prompt_filters import gender_state, gender_rejection
+            if gender_rejection(gender_state(prompt_text), gender_filter, getattr(self.args, "strict_gender", False)):
                 return "Gender prompt filter"
 
         return None
@@ -2300,7 +2296,7 @@ class CivitaiDownloader:
 
     def _gallery_checkpoint_key(self, initial_url):
         # Local filters are absent from the API URL and must also match on resume.
-        names = ("orientation", "gender_filter", "min_width", "min_height", "min_reactions",
+        names = ("orientation", "gender_filter", "strict_gender", "min_width", "min_height", "min_reactions",
                  "require_meta", "include_words", "exclude_words", "skip_prompt_blacklist")
         policy = {name: getattr(self.args, name, None) for name in names}
         payload = [initial_url, self.quality, policy, getattr(self, "prompt_blocklist", DEFAULT_PROMPT_BLOCKLIST)]
