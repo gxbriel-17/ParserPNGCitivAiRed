@@ -60,3 +60,12 @@ def test_fetch_paginates_and_keeps_real_ids(monkeypatch):
     assert "cursor=1" in calls[1].full_url
     assert calls[0].get_header("Authorization") == "Bearer secret"
     assert "secret" not in calls[0].full_url
+    found_multi, _, _ = catalog.fetch_tag_sample(pages=1, browsing_level=31)
+    assert "browsingLevel=31" in calls[-1].full_url
+    assert found_multi == {"3": "tag"}
+
+
+def test_controller_exposes_catalog_count_and_status(tmp_path, qapp):
+    ctrl = AppController(settings_path=tmp_path / "settings.json")
+    assert ctrl.tagCatalogCount > 0
+    assert str(ctrl.tagCatalogCount) in ctrl.tagCatalogStatus

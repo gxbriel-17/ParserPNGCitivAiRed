@@ -67,7 +67,7 @@ def load_cursor(path):
         return ""
 
 
-def fetch_tag_sample(cursor="", api_key="", pages=3):
+def fetch_tag_sample(cursor="", api_key="", pages=3, browsing_level=1):
     """Read at most three public pages. Stop on 429."""
     global _retry_until
     if time.monotonic() < _retry_until:
@@ -77,7 +77,9 @@ def fetch_tag_sample(cursor="", api_key="", pages=3):
     count = min(max(pages, 1), 3)
     for page in range(count):
         params = {"withTags": "true", "limit": 20, "sort": "Most Reactions",
-                  "period": "AllTime", "browsingLevel": 1}
+                  "period": "AllTime"}
+        if isinstance(browsing_level, int) and browsing_level > 0:
+            params["browsingLevel"] = browsing_level
         if cursor:
             params["cursor"] = cursor
         headers = {"Accept": "application/json", "User-Agent": "ParserPNGCitivAiRed/1.0"}

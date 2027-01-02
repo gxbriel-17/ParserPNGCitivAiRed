@@ -102,6 +102,7 @@ class AppController(QObject):
         self._tag_catalog_path = self._settings_path.parent / "image_tag_catalog.json"
         self._tag_catalog = load_catalog(self._tag_catalog_path)
         self._tag_catalog_busy = False
+        self._tag_catalog_status = f"В справочнике: {len(self._tag_catalog)} тегов (пополняется из публичных галерей)"
         self.tagCatalogReady.connect(self._on_tag_catalog_ready)
         self._collections = []
         self._collections_generation = 0
@@ -1406,6 +1407,14 @@ class AppController(QObject):
     def tagCatalogBusy(self):
         return self._tag_catalog_busy
 
+    @Property(int, notify=tagCatalogChanged)
+    def tagCatalogCount(self):
+        return len(self._tag_catalog)
+
+    @Property(str, notify=tagCatalogChanged)
+    def tagCatalogStatus(self):
+        return self._tag_catalog_status
+
     @Slot(str, result="QVariantList")
     def findImageTags(self, query):
         from core.tag_catalog import search_catalog
@@ -1450,11 +1459,13 @@ class AppController(QObject):
         cursor = load_cursor(self._tag_catalog_path)
         key = self._api_key.strip()
         self._tag_catalog_busy = True
+        self._tag_catalog_status = "Обновляю справочник тегов…"
         self.tagCatalogChanged.emit()
+        browsing_level = sum(self._levels) if self._levels else 1
 
         def worker():
             try:
-                result = fetch_tag_sample(cursor, key)
+                result = fetch_tag_sample(cursor, key, browsing_level=browsing_level)
             except Exception:
                 result = ({}, cursor, "Не удалось обновить справочник тегов.")
             self.tagCatalogReady.emit(result)
@@ -1473,6 +1484,11 @@ class AppController(QObject):
             error = "Не удалось сохранить справочник на диск."
         self.tagCatalogChanged.emit()
         self.settingsChanged.emit()
+        self._tag_catalog_status = (
+            error if error
+            else f"В справочнике: {len(self._tag_catalog)} тегов (+{len(found)} за обновление)"
+        )
+        self.tagCatalogChanged.emit()
         self.toastRequested.emit(error or f"Справочник дополнен. Всего тегов: {len(self._tag_catalog)}.",
                                  "error" if error else "success")
 
