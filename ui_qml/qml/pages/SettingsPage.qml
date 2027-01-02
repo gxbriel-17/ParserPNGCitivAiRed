@@ -43,6 +43,38 @@ ScrollView {
         AppCard {
             Layout.fillWidth: true
             SectionHeader {
+                title: "Пресеты загрузки"
+                subtitle: "Сохраните текущие фильтры, сортировку, лимит и стратегию."
+            }
+            AppTextField {
+                id: presetName
+                Layout.fillWidth: true
+                placeholderText: "Имя нового пресета"
+            }
+            RowLayout {
+                AppButton {
+                    text: "Сохранить текущий"
+                    enabled: presetName.text.trim().length > 0
+                    onClicked: controller.saveDownloadPreset(presetName.text.trim())
+                }
+                AppButton { text: "Импорт"; onClicked: controller.importDownloadPreset() }
+            }
+            AppComboBox {
+                id: presetList
+                Layout.fillWidth: true
+                model: controller.downloadPresets
+            }
+            RowLayout {
+                AppButton { text: "Применить"; enabled: presetList.currentIndex >= 0; onClicked: controller.applyDownloadPreset(presetList.currentText) }
+                AppButton { text: "Переименовать"; enabled: presetList.currentIndex >= 0 && presetName.text.trim().length > 0; onClicked: controller.renameDownloadPreset(presetList.currentText, presetName.text.trim()) }
+                AppButton { text: "Экспорт"; enabled: presetList.currentIndex >= 0; onClicked: controller.exportDownloadPreset(presetList.currentText) }
+                AppButton { text: "Удалить"; enabled: presetList.currentIndex >= 0; onClicked: controller.deleteDownloadPreset(presetList.currentText) }
+            }
+        }
+
+        AppCard {
+            Layout.fillWidth: true
+            SectionHeader {
                 title: "Хранение настроек и совместимость"
                 subtitle: "Настройки QML сохраняются автоматически. Старые настройки импортируются при первом запуске."
             }

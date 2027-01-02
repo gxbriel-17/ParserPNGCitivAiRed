@@ -279,3 +279,16 @@ def test_update_reuses_existing_folder_and_keeps_resume(tmp_path: Path, qapp, mo
     assert args[args.index("--folder_name") + 1] == folder.name
     assert args[args.index("--redownload") + 1] == "2"
     assert "--restart_scan" not in args
+
+def test_download_presets_roundtrip_and_exclude_secrets(tmp_path: Path, qapp):
+    ctrl = AppController(settings_path=tmp_path / "settings.json")
+    ctrl.versionDistribution = "Сначала новые версии"
+    ctrl.apiKey = "secret-token"
+    assert ctrl.saveDownloadPreset("Test")
+    restored = AppController(settings_path=tmp_path / "settings.json")
+    restored.versionDistribution = "Общая галерея"
+    assert restored.applyDownloadPreset("Test")
+    assert restored.versionDistribution == "Сначала новые версии"
+    assert "secret-token" not in (tmp_path / "settings.json").read_text(encoding="utf-8")
+    assert restored.renameDownloadPreset("Test", "Renamed")
+    assert restored.deleteDownloadPreset("Renamed")

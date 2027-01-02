@@ -40,6 +40,7 @@ from core.civitai_url import parse_civitai_model_url
 from core.contracts import FilterPolicy, JobSpec
 from core.downloader_args import build_downloader_args
 from core.filter_profiles import valid_profile_name, validate_profile, validated_profiles
+from core.download_presets import load_presets, validate_preset
 from core.http_security import CivitaiApiRedirectHandler
 from core.settings_store import load_settings, save_settings
 from ui_qml.models import (
@@ -99,6 +100,7 @@ class AppController(QObject):
         self.storageResult.connect(self._on_storage_result)
         raw_profiles = self._settings.get("filter_profiles", {})
         self._filter_profiles = validated_profiles(raw_profiles)
+        self._download_presets = load_presets(self._settings.get("download_presets", {}))
 
         # Sub-models exposed to QML
         cfg_dir = self._settings_path.parent
@@ -845,6 +847,98 @@ class AppController(QObject):
         self.settingsChanged.emit()
 
     @Property("QStringList", notify=settingsChanged)
+    def downloadPresets(self):
+        return sorted(self._download_presets, key=str.casefold)
+
+    @Slot(str, result=bool)
+    def saveDownloadPreset(self, name):
+        try:
+            if not valid_profile_name(name) or (name not in self._download_presets and len(self._download_presets) >= 30):
+                raise ValueError("Некорректное имя или достигнут предел пресетов.")
+            self.saveSettings()
+            snapshot = {**self._settings, **self._profile_snapshot()}
+            self._download_presets[name.strip()] = validate_preset(snapshot)
+            self.saveSettings()
+            self.settingsChanged.emit()
+            return True
+        except (ValueError, TypeError) as exc:
+            self.toastRequested.emit(str(exc), "error")
+            return False
+
+    @Slot(str, result=bool)
+    def applyDownloadPreset(self, name):
+        preset = self._download_presets.get(name)
+        if not preset:
+            return False
+        self.setLevelPreset(preset["browsing_levels"])
+        mapping = {"orientation": "orientation", "gender": "gender", "strict_gender": "strictGender",
+                   "min_width": "minWidth", "min_height": "minHeight", "min_reactions": "minReactions",
+                   "require_meta": "requireMeta", "skip_buzz": "skipPromptBlacklist",
+                   "skip_author_blacklist": "skipAuthorBlacklist", "verify_existing_posts": "verifyExistingPosts",
+                   "include_words": "includeWords", "exclude_words": "excludeWords", "quality": "quality",
+                   "sort": "sort", "period": "period", "image_limit": "imageLimit",
+                   "base_models": "baseModels", "username": "username", "tag_ids": "tagIds",
+                   "workers": "workers", "adaptive_workers": "adaptiveWorkers",
+                   "save_meta": "saveMeta", "create_zip": "createZip"}
+        for key, prop in mapping.items():
+            if key in preset:
+                setattr(self, prop, preset[key])
+        if "version_distribution" in preset:
+            self.versionDistribution = VERSION_DIST_LABELS[preset["version_distribution"]]
+        self.saveSettings()
+        return True
+
+    @Slot(str, result=bool)
+    def deleteDownloadPreset(self, name):
+        if name not in self._download_presets:
+            return False
+        del self._download_presets[name]
+        self.saveSettings()
+        self.settingsChanged.emit()
+        return True
+
+    @Slot(str, str, result=bool)
+    def renameDownloadPreset(self, old, new):
+        new = new.strip()
+        if old not in self._download_presets or not valid_profile_name(new) or new in self._download_presets:
+            return False
+        self._download_presets[new] = self._download_presets.pop(old)
+        self.saveSettings()
+        self.settingsChanged.emit()
+        return True
+
+    @Slot(str)
+    def exportDownloadPreset(self, name):
+        if name not in self._download_presets:
+            return
+        path, _ = QFileDialog.getSaveFileName(None, "Экспорт пресета", name + ".json", "JSON (*.json)")
+        if path:
+            try:
+                Path(path).write_text(json.dumps({"name": name, "settings": self._download_presets[name]},
+                                                 ensure_ascii=False, indent=2), encoding="utf-8")
+            except OSError as exc:
+                self.toastRequested.emit(str(exc), "error")
+
+    @Slot()
+    def importDownloadPreset(self):
+        path, _ = QFileDialog.getOpenFileName(None, "Импорт пресета", "", "JSON (*.json)")
+        if not path:
+            return
+        try:
+            source = Path(path)
+            if source.stat().st_size > 100000:
+                raise ValueError("Файл пресета слишком большой.")
+            raw = json.loads(source.read_text(encoding="utf-8"))
+            name = raw["name"]
+            if not valid_profile_name(name) or name in self._download_presets or len(self._download_presets) >= 30:
+                raise ValueError("Имя пресета занято или недопустимо.")
+            self._download_presets[name.strip()] = validate_preset(raw["settings"])
+            self.saveSettings()
+            self.settingsChanged.emit()
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            self.toastRequested.emit(str(exc), "error")
+
+    @Property("QStringList", notify=settingsChanged)
     def filterProfiles(self) -> list[str]:
         return sorted(self._filter_profiles, key=str.casefold)
 
@@ -1058,6 +1152,7 @@ class AppController(QObject):
 
         candidate = {**self._settings,
             "filter_profiles": self._filter_profiles,
+            "download_presets": self._download_presets,
             "url": self._url.strip(),
             "output": self._output_dir.strip(),
             "batch_destination": self._batch_destination,
