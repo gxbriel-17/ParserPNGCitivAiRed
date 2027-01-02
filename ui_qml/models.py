@@ -25,6 +25,7 @@ class LogListModel(QAbstractListModel):
         super().__init__(parent)
         self._all: list[tuple[str, str]] = []
         self._visible: list[tuple[str, str]] = []
+        self._original = False
         self._errors_only = False
         self._search = ""
 
@@ -39,7 +40,8 @@ class LogListModel(QAbstractListModel):
             return None
         line, level = self._visible[index.row()]
         if role == self.TextRole or role == Qt.ItemDataRole.DisplayRole:
-            return line
+            from core.log_localization import localize_log
+            return line if self._original else localize_log(line)
         if role == self.LevelRole:
             return level
         return None
@@ -58,7 +60,8 @@ class LogListModel(QAbstractListModel):
     def _matches(self, line: str, level: str) -> bool:
         if self._errors_only and level not in ("error", "skip"):
             return False
-        return not (self._search and self._search not in line.lower())
+        from core.log_localization import localize_log
+        return not (self._search and self._search not in line.lower() and self._search not in localize_log(line).lower())
 
     def _rebuild(self) -> None:
         self.beginResetModel()
@@ -80,6 +83,12 @@ class LogListModel(QAbstractListModel):
             self._visible.append((line, level))
             self.endInsertRows()
             self.countChanged.emit()
+
+    @Slot(bool)
+    def setOriginal(self, enabled):
+        if self._original != enabled:
+            self._original = enabled
+            self._rebuild()
 
     @Slot(bool)
     def setErrorsOnly(self, enabled: bool) -> None:

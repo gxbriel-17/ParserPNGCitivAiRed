@@ -292,3 +292,12 @@ def test_download_presets_roundtrip_and_exclude_secrets(tmp_path: Path, qapp):
     assert "secret-token" not in (tmp_path / "settings.json").read_text(encoding="utf-8")
     assert restored.renameDownloadPreset("Test", "Renamed")
     assert restored.deleteDownloadPreset("Renamed")
+
+def test_russian_log_and_file_details(tmp_path: Path, qapp):
+    ctrl = AppController(settings_path=tmp_path / "settings.json")
+    ctrl._handle_line('GUI_EVENT {"type":"file-detail","image_id":"123","post_id":45,"path":"H:/123.png","carousel_extra":true}')
+    assert "Докачан кадр 123" in ctrl.logModel.data(ctrl.logModel.index(0, 0))
+    ctrl.logModel.append("Output Directory: H:/Gallery")
+    assert ctrl.logModel.data(ctrl.logModel.index(1, 0)) == "Папка сохранения: H:/Gallery"
+    ctrl.logModel.setOriginal(True)
+    assert ctrl.logModel.data(ctrl.logModel.index(1, 0)) == "Output Directory: H:/Gallery"

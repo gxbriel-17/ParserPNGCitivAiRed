@@ -7,6 +7,7 @@ TextField {
     property bool invalid: false
     property string tooltipText: ""
 
+    implicitWidth: 200
     implicitHeight: Theme.inputHeight
     font.family: Theme.fontFamily
     font.pixelSize: Theme.fontBody

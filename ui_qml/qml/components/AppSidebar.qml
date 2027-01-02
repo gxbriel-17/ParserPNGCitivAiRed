@@ -12,7 +12,7 @@ Rectangle {
     color: Theme.sidebarBg
     border.width: 1
     border.color: Theme.sidebarBorder
-    implicitWidth: compact ? 68 : 232
+    implicitWidth: compact ? 64 : 192
 
     Behavior on implicitWidth { NumberAnimation { duration: Theme.animNormal; easing.type: Easing.OutCubic } }
     Behavior on color { ColorAnimation { duration: Theme.animNormal } }

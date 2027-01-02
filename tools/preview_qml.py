@@ -42,8 +42,10 @@ with tempfile.TemporaryDirectory(prefix="qml-preview-") as temp:
     window.setProperty("currentPage", args.page)
     if args.open_log:
         window.setProperty("logExpanded", True)
-        controller._handle_line("INFO · Проверка выбранной галереи")
-        controller._handle_line("INFO · Получена страница метаданных")
+        controller._handle_line("2027-01-02 12:00:00,001 - INFO - Scanning combined gallery for model 7240")
+        controller._handle_line("2027-01-02 12:00:01,001 - INFO - API page batch result: downloaded=12, skipped=4, scheduled=12")
+        controller._handle_line('GUI_EVENT {"type":"file-detail","image_id":"12345","post_id":812,"path":"C:/Gallery/12345.png"}')
+        controller._handle_line('GUI_EVENT {"type":"file-detail","image_id":"12346","post_id":812,"path":"C:/Gallery/12346.png","carousel_extra":true}')
     if args.demo_progress:
         controller._reset_run_metrics("Загрузка галереи", "Проверка выбранных публикаций", True, 500)
         controller._handle_line('GUI_EVENT {"type":"page-progress","page":4,"downloaded":172,"skipped":31,"api_items":203}')

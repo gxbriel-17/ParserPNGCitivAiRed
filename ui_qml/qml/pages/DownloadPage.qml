@@ -7,6 +7,7 @@ import "../components"
 ColumnLayout {
     id: page
     property bool advancedOpen: false
+    property bool globalSearchOpen: false
     property bool showApiKey: false
     signal openFilters()
     signal openBatch()
@@ -31,80 +32,51 @@ ColumnLayout {
             width: scroller.availableWidth
             spacing: Theme.sp16
 
-        AppCard {
+        // Page title and wrapping actions
+        ColumnLayout {
             Layout.fillWidth: true
-            SectionHeader {
-                title: "Глобальный поиск по тегам"
-                subtitle: "Поиск изображений по числовым ID тегов во всех галереях."
-            }
-            RowLayout {
-                Layout.fillWidth: true
-                AppTextField {
-                    Layout.fillWidth: true
-                    placeholderText: "ID тегов через пробел или запятую"
-                    text: controller.globalTags
-                    onTextEdited: controller.globalTags = text
-                }
-                AppComboBox {
-                    model: ["AND · все", "OR · любой"]
-                    currentIndex: controller.globalTagMode === "or" ? 1 : 0
-                    onActivated: controller.globalTagMode = currentIndex === 1 ? "or" : "and"
-                }
-                AppButton {
-                    text: "Запустить поиск"
-                    enabled: !controller.running && controller.globalTags.trim().length > 0
-                    onClicked: controller.startGlobalTagSearch()
-                }
+            spacing: Theme.sp8
+            Text {
+                text: "Загрузка галереи"
+                font.family: Theme.fontFamily
+                font.pixelSize: Theme.fontPageTitle
+                font.weight: Font.DemiBold
+                color: Theme.textPrimary
             }
             Text {
-                text: "Результаты сохраняются в Tag_Search. Применяются текущие фильтры галереи."
-                color: Theme.textSecondary
+                Layout.fillWidth: true
+                text: "Укажите ссылку на модель или версию Civitai."
                 font.family: Theme.fontFamily
+                font.pixelSize: Theme.fontCaption
+                color: Theme.textSecondary
+                wrapMode: Text.Wrap
             }
-        }
-
-        // Page title
-        RowLayout {
-            Layout.fillWidth: true
-            ColumnLayout {
-                spacing: 2
-                Text {
-                    text: "Загрузка галереи"
-                    font.family: Theme.fontFamily
-                    font.pixelSize: Theme.fontPageTitle
-                    font.weight: Font.DemiBold
-                    color: Theme.textPrimary
+            Flow {
+                Layout.fillWidth: true
+                spacing: Theme.sp8
+                AppButton {
+                    text: "Проверить фильтры"
+                    tooltipText: "Проверить до 50 изображений без скачивания."
+                    enabled: !controller.running && controller.urlValid
+                    onClicked: controller.previewFilters()
                 }
-                Text {
-                    text: "Вставьте ссылку на модель или версию Civitai — параметры и фильтры применятся автоматически."
-                    font.family: Theme.fontFamily
-                    font.pixelSize: Theme.fontCaption
-                    color: Theme.textSecondary
+                AppButton {
+                    text: "Обновить коллекцию"
+                    tooltipText: "Скачать недостающие изображения модели."
+                    enabled: !controller.running && controller.urlValid
+                    onClicked: controller.startCollectionUpdate()
                 }
-            }
-            Item { Layout.fillWidth: true }
-            AppButton {
-                text: "Проверить фильтры"
-                tooltipText: "Проверить до 50 изображений без скачивания."
-                enabled: !controller.running && controller.urlValid
-                onClicked: controller.previewFilters()
-            }
-            AppButton {
-                text: "Обновить коллекцию"
-                tooltipText: "Повторно проверить модель и скачать только отсутствующие изображения."
-                enabled: !controller.running && controller.urlValid
-                onClicked: controller.startCollectionUpdate()
-            }
-            AppButton {
-                text: "Проверить коллекцию"
-                tooltipText: "Проверить папку сохранения без изменения файлов. Отчёт появится в журнале."
-                enabled: !controller.running
-                onClicked: controller.startCollectionAudit()
-            }
-            AppButton {
-                text: "Восстановить карусели"
-                enabled: !controller.running
-                onClicked: controller.startCarouselRepair()
+                AppButton {
+                    text: "Проверить коллекцию"
+                    tooltipText: "Проверить папку без изменения файлов."
+                    enabled: !controller.running
+                    onClicked: controller.startCollectionAudit()
+                }
+                AppButton {
+                    text: "Восстановить карусели"
+                    enabled: !controller.running
+                    onClicked: controller.startCarouselRepair()
+                }
             }
         }
 
@@ -153,7 +125,7 @@ ColumnLayout {
                         id: statusPillTxt
                         anchors.centerIn: parent
                         text: controller.urlValid
-                              ? ("Model ID: " + controller.detectedModelId + (controller.detectedVersionId ? "  ·  Version: " + controller.detectedVersionId : "  ·  Все версии"))
+                              ? ("ID модели: " + controller.detectedModelId + (controller.detectedVersionId ? "  ·  Версия: " + controller.detectedVersionId : "  ·  Все версии"))
                               : "Некорректная ссылка Civitai"
                         font.family: Theme.fontFamily
                         font.pixelSize: Theme.fontCaption
@@ -200,7 +172,7 @@ ColumnLayout {
                     spacing: Theme.sp8
                     AppTextField {
                         Layout.fillWidth: true
-                        placeholderText: "API key (необязательно)"
+                        placeholderText: "Ключ API (необязательно)"
                         echoMode: page.showApiKey ? TextInput.Normal : TextInput.Password
                         text: controller.apiKey
                         onTextEdited: controller.apiKey = text
@@ -260,9 +232,10 @@ ColumnLayout {
                     Text { text: "Сортировка"; font.family: Theme.fontFamily; font.pixelSize: Theme.fontCaption; color: Theme.textSecondary }
                     AppComboBox {
                         Layout.fillWidth: true
-                        model: ["Most Reactions", "Most Comments", "Most Collected", "Newest", "Oldest", "Random"]
-                        currentIndex: Math.max(0, model.indexOf(controller.sort))
-                        onActivated: controller.sort = currentText
+                        readonly property var values: ["Most Reactions", "Most Comments", "Most Collected", "Newest", "Oldest", "Random"]
+                        model: ["По реакциям", "По комментариям", "По коллекциям", "Сначала новые", "Сначала старые", "Случайно"]
+                        currentIndex: Math.max(0, values.indexOf(controller.sort))
+                        onActivated: controller.sort = values[currentIndex]
                     }
                 }
 
@@ -272,9 +245,10 @@ ColumnLayout {
                     Text { text: "Период"; font.family: Theme.fontFamily; font.pixelSize: Theme.fontCaption; color: Theme.textSecondary }
                     AppComboBox {
                         Layout.fillWidth: true
-                        model: ["AllTime", "Year", "Month", "Week", "Day"]
-                        currentIndex: Math.max(0, model.indexOf(controller.period))
-                        onActivated: controller.period = currentText
+                        readonly property var values: ["AllTime", "Year", "Month", "Week", "Day"]
+                        model: ["За всё время", "За год", "За месяц", "За неделю", "За день"]
+                        currentIndex: Math.max(0, values.indexOf(controller.period))
+                        onActivated: controller.period = values[currentIndex]
                     }
                 }
 
@@ -535,6 +509,51 @@ ColumnLayout {
                 AppButton { text: "Все"; implicitHeight: 34; onClicked: controller.setLevelPreset([1, 2, 4, 8, 16]) }
             }
         }
+        AppCard {
+            Layout.fillWidth: true
+            RowLayout {
+                Layout.fillWidth: true
+                SectionHeader {
+                    Layout.fillWidth: true
+                    title: "Глобальный поиск по тегам"
+                    subtitle: "Поиск по ID тегов во всех галереях."
+                }
+                AppButton {
+                    variant: "ghost"
+                    text: page.globalSearchOpen ? "Свернуть ▾" : "Открыть ▸"
+                    onClicked: page.globalSearchOpen = !page.globalSearchOpen
+                }
+            }
+            RowLayout {
+                visible: page.globalSearchOpen
+                Layout.fillWidth: true
+                AppTextField {
+                    Layout.fillWidth: true
+                    placeholderText: "ID тегов через пробел или запятую"
+                    text: controller.globalTags
+                    onTextEdited: controller.globalTags = text
+                }
+                AppComboBox {
+                    model: ["AND · все", "OR · любой"]
+                    currentIndex: controller.globalTagMode === "or" ? 1 : 0
+                    onActivated: controller.globalTagMode = currentIndex === 1 ? "or" : "and"
+                }
+                AppButton {
+                    text: "Запустить поиск"
+                    enabled: !controller.running && controller.globalTags.trim().length > 0
+                    onClicked: controller.startGlobalTagSearch()
+                }
+            }
+            Text {
+                visible: page.globalSearchOpen
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                text: "Результаты сохраняются в Tag_Search. Применяются текущие фильтры галереи."
+                color: Theme.textSecondary
+                font.family: Theme.fontFamily
+            }
+        }
+
     }
     }
 

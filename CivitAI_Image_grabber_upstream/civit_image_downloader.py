@@ -2264,6 +2264,9 @@ class CivitaiDownloader:
              tags_to_mark = [current_tag] if current_tag else []
              await self.mark_image_as_downloaded(str(image_id), final_image_path, self.quality, tags=tags_to_mark, url=item.get('url'), checkpoint_name=checkpoint_name, context=parent_result_key, provenance=item.get('_provenance'))
              self._update_disk_image_indexes(str(image_id), None, final_image_path)
+             if getattr(self.args, "gui_progress", False):
+                 _emit_gui_event("file-detail", image_id=str(image_id), post_id=item.get("postId"),
+                                 path=final_image_path, carousel_extra=bool(carousel_extra))
              if not getattr(self.args, "no_meta_files", False):
                  await self._write_meta_data(meta, base_path_no_ext, str(image_id), username, base_model=model_name_for_meta)
              if not meta or all(str(v).strip() == '' for v in meta.values()):

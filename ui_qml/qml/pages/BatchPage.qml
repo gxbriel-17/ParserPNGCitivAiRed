@@ -15,30 +15,26 @@ ScrollView {
         width: page.availableWidth
         spacing: Theme.sp16
 
-    RowLayout {
+    ColumnLayout {
         Layout.fillWidth: true
-        ColumnLayout {
-            spacing: 2
-            Text {
-                text: "Пакетная загрузка"
-                font.family: Theme.fontFamily
-                font.pixelSize: Theme.fontPageTitle
-                font.weight: Font.DemiBold
-                color: Theme.textPrimary
-            }
-            Text {
-                text: "1) Выберите папку назначения  ·  2) Добавьте ссылки (или просканируйте папку)  ·  3) Нажмите «Запустить пакет»."
-                font.family: Theme.fontFamily
-                font.pixelSize: Theme.fontCaption
-                color: Theme.textSecondary
-            }
+        spacing: Theme.sp8
+        Text {
+            text: "Пакетная загрузка"
+            font.family: Theme.fontFamily
+            font.pixelSize: Theme.fontPageTitle
+            font.weight: Font.DemiBold
+            color: Theme.textPrimary
         }
-        Item { Layout.fillWidth: true }
+        Text {
+            Layout.fillWidth: true
+            text: "Выберите папку, добавьте ссылки и запустите очередь."
+            wrapMode: Text.Wrap
+            color: Theme.textSecondary
+            font.family: Theme.fontFamily
+        }
         AppButton {
             variant: "primary"
-            large: true
-            text: "▶ Запустить пакет (" + queueList.count + ")"
-            tooltipText: "Запустить очередь с текущими фильтрами и папкой назначения."
+            text: "Запустить пакет (" + queueList.count + ")"
             shortcutHint: "Ctrl + Enter"
             enabled: !controller.running && queueList.count > 0 && controller.batchOutputDir.trim().length > 0
             onClicked: controller.startBatch(false)
@@ -163,13 +159,17 @@ ScrollView {
         Layout.minimumHeight: 280
         Layout.preferredHeight: 380
 
-        RowLayout {
+        Flow {
             Layout.fillWidth: true
             spacing: Theme.sp8
-            SectionHeader {
-                title: "Шаг 2 · Очередь загрузки (" + queueList.count + ")"
+            Text {
+                text: "Очередь (" + queueList.count + ")"
+                color: Theme.textPrimary
+                font.family: Theme.fontFamily
+                font.weight: Font.DemiBold
+                height: 38
+                verticalAlignment: Text.AlignVCenter
             }
-            Item { Layout.fillWidth: true }
             Text {
                 text: controller.batchStorageStatus
                 color: controller.batchStorageStatus.startsWith("Список") ? Theme.textSecondary : Theme.danger

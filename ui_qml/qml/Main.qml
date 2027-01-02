@@ -9,8 +9,8 @@ import "pages"
 ApplicationWindow {
     id: win
     visible: true
-    width: 1440
-    height: 900
+    width: 1180
+    height: 800
     minimumWidth: 920
     minimumHeight: 620
     title: "Civitai Gallery Downloader"
@@ -18,6 +18,8 @@ ApplicationWindow {
 
     property int currentPage: 0
     property bool logExpanded: false
+    property real logHeight: Math.min(360, Math.max(220, height * 0.38))
+    readonly property real contentMaxWidth: 1080
 
     // Global Keyboard Shortcuts
     Shortcut { sequence: "Ctrl+1"; onActivated: win.currentPage = 0 }
@@ -127,7 +129,7 @@ ApplicationWindow {
         AppSidebar {
             id: sidebar
             Layout.fillHeight: true
-            compact: win.width < 1100
+            compact: win.width < 1000
             currentIndex: [0, 1, 7, 6].indexOf(win.currentPage) >= 0 ? [0, 1, 7, 6].indexOf(win.currentPage) : 3
             items: [
                 { label: "Скачивание", icon: "↓", shortcut: "Ctrl+1" },
@@ -238,8 +240,12 @@ ApplicationWindow {
 
                 StackLayout {
                     id: pageStack
-                    anchors.fill: parent
-                    anchors.margins: Theme.sp24
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    anchors.top: parent.top
+                    anchors.bottom: parent.bottom
+                    anchors.topMargin: Theme.sp16
+                    anchors.bottomMargin: Theme.sp16
+                    width: Math.min(win.contentMaxWidth, Math.max(0, parent.width - 2 * Theme.sp16))
                     currentIndex: win.currentPage
 
                     DownloadPage {
@@ -284,11 +290,44 @@ ApplicationWindow {
                     // Collapsible Log Drawer
                     ColumnLayout {
                         Layout.fillWidth: true
-                        Layout.leftMargin: Theme.sp24
-                        Layout.rightMargin: Theme.sp24
+                        Layout.leftMargin: Math.max(Theme.sp16, (win.width - sidebar.width - win.contentMaxWidth) / 2)
+                        Layout.rightMargin: Math.max(Theme.sp16, (win.width - sidebar.width - win.contentMaxWidth) / 2)
                         Layout.bottomMargin: Theme.sp12
                         visible: win.logExpanded
                         spacing: Theme.sp8
+
+                        Rectangle {
+                            Layout.fillWidth: true
+                            implicitHeight: 12
+                            color: "transparent"
+                            Rectangle {
+                                anchors.centerIn: parent
+                                width: 42; height: 3; radius: 2
+                                color: dragHandle.containsMouse ? Theme.accent : Theme.border
+                            }
+                            MouseArea {
+                                id: dragHandle
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.SizeVerCursor
+                                AppTooltip {
+                                    visible: dragHandle.containsMouse
+                                    text: "Потяните вверх или вниз, чтобы изменить высоту журнала"
+                                }
+                                property real startY: 0
+                                property real startHeight: 0
+                                onPressed: mouse => {
+                                    startY = mapToItem(win.contentItem, mouse.x, mouse.y).y
+                                    startHeight = win.logHeight
+                                }
+                                onPositionChanged: mouse => {
+                                    if (pressed) {
+                                        let y = mapToItem(win.contentItem, mouse.x, mouse.y).y
+                                        win.logHeight = Math.max(160, Math.min(win.height * 0.58, startHeight + startY - y))
+                                    }
+                                }
+                            }
+                        }
 
                         RowLayout {
                             Layout.fillWidth: true
@@ -298,6 +337,16 @@ ApplicationWindow {
                                 Layout.preferredWidth: 240
                                 placeholderText: "Поиск в журнале… (Ctrl+F)"
                                 onTextEdited: controller.logModel.setSearch(text)
+                            }
+                            AppCheckBox {
+                                text: "Оригинал"
+                                tooltipText: "Показать исходные сообщения загрузчика."
+                                onToggled: controller.logModel.setOriginal(checked)
+                            }
+                            AppCheckBox {
+                                id: followLog
+                                text: "Следить"
+                                checked: true
                             }
                             AppCheckBox {
                                 text: "Только ошибки и пропуски"
@@ -310,7 +359,8 @@ ApplicationWindow {
 
                         Rectangle {
                             Layout.fillWidth: true
-                            Layout.preferredHeight: 170
+                            Layout.preferredHeight: Math.min(win.logHeight, win.height * 0.58)
+                            Layout.minimumHeight: 120
                             radius: Theme.r12
                             color: Theme.bg
                             border.width: 1
@@ -322,7 +372,7 @@ ApplicationWindow {
                                 anchors.margins: Theme.sp8
                                 clip: true
                                 model: controller.logModel
-                                onCountChanged: Qt.callLater(positionViewAtEnd)
+                                onCountChanged: if (followLog.checked) Qt.callLater(positionViewAtEnd)
                                 ScrollBar.vertical: ScrollBar { }
                                 delegate: Text {
                                     width: logView.width - 12

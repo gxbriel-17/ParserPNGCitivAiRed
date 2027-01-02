@@ -5,13 +5,14 @@ import ".."
 Rectangle {
     id: panel
     property bool logExpanded: false
+    readonly property bool condensed: logExpanded
     property bool filtersExpanded: false
     signal toggleLog()
     Layout.fillWidth: true
     color: Theme.chromeBg
     border.width: 1
     border.color: Theme.border
-    implicitHeight: body.implicitHeight + Theme.sp24
+    implicitHeight: body.implicitHeight + (condensed ? Theme.sp12 : Theme.sp24)
 
     function duration(seconds) {
         let h = Math.floor(seconds / 3600)
@@ -117,7 +118,7 @@ Rectangle {
             }
         }
         RowLayout {
-            visible: controller.running || controller.currentOperation !== "Ожидание"
+            visible: !panel.condensed && (controller.running || controller.currentOperation !== "Ожидание")
             Layout.fillWidth: true
             spacing: Theme.sp16
             Text {
@@ -138,6 +139,14 @@ Rectangle {
             visible: controller.running || controller.currentOperation !== "Ожидание"
             Layout.fillWidth: true
             spacing: Theme.sp16
+            Text {
+                visible: panel.condensed
+                text: "Основные " + controller.primaryCount + (controller.primaryLimit > 0 ? " / " + controller.primaryLimit : "") +
+                      " · Карусели +" + controller.carouselExtraCount
+                color: Theme.accent
+                font.family: Theme.fontFamily
+                font.pixelSize: Theme.fontCaption
+            }
             Repeater {
                 model: [
                     { label: "Скачано", value: controller.downloadedCount, tint: Theme.success },
@@ -177,7 +186,7 @@ Rectangle {
             }
         }
         Text {
-            visible: controller.running && !controller.statusText.startsWith("Скачано:")
+            visible: !panel.condensed && controller.running && !controller.statusText.startsWith("Скачано:")
             Layout.fillWidth: true
             text: controller.statusText
             elide: Text.ElideRight

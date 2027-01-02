@@ -1805,6 +1805,12 @@ class AppController(QObject):
                 event = None
         if event:
             etype = event.get("type")
+            if etype == "file-detail":
+                stamp = datetime.now().strftime("%H:%M:%S")
+                kind = "Докачан кадр" if event.get("carousel_extra") else "Скачано"
+                post = f" · пост {event['post_id']}" if event.get("post_id") is not None else ""
+                self.logModel.append(f"{stamp} · {kind} {event.get('image_id', '?')}{post} · {event.get('path', '')}")
+                return
             if etype == "filter-preview":
                 reasons = ", ".join(f"{key}: {value}" for key, value in event.get("rejected", {}).items()) or "нет"
                 self._status_text = (f"Выборка {event.get('examined', 0)} · прошло {event.get('passed', 0)} · "
