@@ -22,6 +22,12 @@ from core.batch_download import (batch_folder, count_images, discover_urls, load
                                  source_folder_names, validate_destination)
 from core.civitai_url import parse_civitai_model_url
 from core.blocklist import BlocklistConfig, MALE_STRICT_CATEGORY
+from core.collection_audit import (
+    audit_collection,
+    export_audit_csv,
+    export_audit_json,
+    repair_collection_issues,
+)
 from core.contracts import FilterPolicy, JobSpec
 from core.downloader_args import build_downloader_args
 from core.http_security import CivitaiApiRedirectHandler
@@ -459,6 +465,8 @@ class CivitaiGui:
         self.repair_button.pack(side="left", padx=(0, 8))
         self.batch_button = ttk.Button(actions, text="Пакетная загрузка…", command=self._open_batch)
         self.batch_button.pack(side="left", padx=(0, 8))
+        self.audit_button = ttk.Button(actions, text="Аудит…", command=self._open_collection_audit)
+        self.audit_button.pack(side="left", padx=(0, 8))
         ttk.Button(actions, text="Открыть папку", command=self._open_output).pack(side="right")
         ttk.Button(actions, text="Клавиши · F1", command=self._shortcut_help).pack(side="right", padx=(0, 8))
         progress = ttk.Frame(footer)
@@ -822,6 +830,88 @@ class CivitaiGui:
                             ("done", 1 if failures else 0, None, f"Пакет завершён. Ошибок моделей: {failures}."))
         except Exception as error:
             self.events.put(("error", f"Пакетная загрузка: {error}"))
+
+    def _open_collection_audit(self) -> None:
+        target = Path(self.output_var.get().strip() or ".").expanduser()
+        if not target.is_dir():
+            messagebox.showerror("Аудит коллекций", f"Папка не найдена: {target}", parent=self.root)
+            return
+        win = tk.Toplevel(self.root)
+        win.title("Аудит и обслуживание коллекций")
+        win.transient(self.root)
+        win.grab_set()
+        frame = ttk.Frame(win, padding=12)
+        frame.pack(fill="both", expand=True)
+        status_var = tk.StringVar(value=f"Папка: {target}\nРежим по умолчанию: только чтение (без изменения файлов).")
+        ttk.Label(frame, textvariable=status_var, wraplength=600).pack(anchor="w", pady=(0, 8))
+        text = scrolledtext.ScrolledText(frame, width=82, height=16, state="disabled")
+        text.pack(fill="both", expand=True, pady=(0, 8))
+        quarantine_var = tk.BooleanVar(value=False)
+        clean_parts_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(frame, text="Перенести повреждённые файлы в .quarantine (не удалять)", variable=quarantine_var).pack(anchor="w")
+        ttk.Checkbutton(frame, text="Удалить только сиротские временные файлы (.part / .tmp)", variable=clean_parts_var).pack(anchor="w", pady=(0, 8))
+        last_report = {"value": None}
+
+        def set_text(body: str) -> None:
+            text.configure(state="normal")
+            text.delete("1.0", "end")
+            text.insert("1.0", body)
+            text.configure(state="disabled")
+
+        def run_scan() -> None:
+            status_var.set("Выполняется проверка коллекции (без изменения файлов)…")
+            db_path = REPO_DIR / "tracking_database.sqlite"
+            def worker() -> None:
+                rep = audit_collection(target, database_path=db_path if db_path.is_file() else None)
+                last_report["value"] = rep
+                counts = rep.counts_by_category()
+                lines = [
+                    f"Проверено изображений: {rep.scanned_files} ({rep.total_bytes / (1024 * 1024):.2f} МБ)",
+                    f"SQLite quick_check: {rep.sqlite_quick_check}",
+                    f"Сводка проблем: {counts or 'проблем не обнаружено'}",
+                    "",
+                ]
+                for f in rep.findings[:300]:
+                    lines.append(f"[{f.category}] {f.model_folder} | {f.detail} -> {f.path}")
+                def apply() -> None:
+                    status_var.set("Аудит завершён (изменения на диск не вносились).")
+                    set_text("\n".join(lines))
+                self.root.after(0, apply)
+            threading.Thread(target=worker, daemon=True).start()
+
+        def export_report(kind: str) -> None:
+            rep = last_report["value"]
+            if rep is None:
+                return
+            ext = ".json" if kind == "json" else ".csv"
+            out = filedialog.asksaveasfilename(parent=win, defaultextension=ext, initialfile=f"audit_report{ext}")
+            if not out:
+                return
+            if kind == "json":
+                export_audit_json(rep, Path(out))
+            else:
+                export_audit_csv(rep, Path(out))
+            messagebox.showinfo("Экспорт", f"Отчёт сохранён: {out}", parent=win)
+
+        def apply_repair() -> None:
+            rep = last_report["value"]
+            if rep is None:
+                return
+            if not quarantine_var.get() and not clean_parts_var.get():
+                messagebox.showinfo("Обслуживание", "Выберите хотя бы одно действие.", parent=win)
+                return
+            res = repair_collection_issues(rep, quarantine_corrupt=quarantine_var.get(), clean_orphan_parts=clean_parts_var.get())
+            messagebox.showinfo("Обслуживание завершено", f"В карантин: {res['quarantined']}, удалено .part/.tmp: {res['removed_parts']}.", parent=win)
+            run_scan()
+
+        btns = ttk.Frame(frame)
+        btns.pack(fill="x")
+        ttk.Button(btns, text="Проверить", command=run_scan, style="Primary.TButton").pack(side="left")
+        ttk.Button(btns, text="Экспорт JSON", command=lambda: export_report("json")).pack(side="left", padx=6)
+        ttk.Button(btns, text="Экспорт CSV", command=lambda: export_report("csv")).pack(side="left")
+        ttk.Button(btns, text="Исправить выбранное", command=apply_repair).pack(side="right")
+        install_shortcuts(win, {}, close=win.destroy)
+        run_scan()
 
     def _build_job(self, repair: bool = False) -> JobSpec:
         try:
