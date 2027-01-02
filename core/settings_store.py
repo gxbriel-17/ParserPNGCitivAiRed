@@ -137,20 +137,60 @@ def save_settings(path: Path, settings: dict) -> dict:
             temp_path.unlink()
 
 
-def load_settings(path: Path, legacy_path: Path | None = None) -> dict:
-    """Load settings, migrate legacy location, and preserve malformed data for diagnosis."""
+def _atomic_write_json(target: Path, payload: dict) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temp_path: Path | None = None
+    try:
+        with NamedTemporaryFile(
+            mode="w", encoding="utf-8", newline="\n", dir=target.parent,
+            prefix=f".{target.name}.", suffix=".tmp", delete=False,
+        ) as temp:
+            temp_path = Path(temp.name)
+            json.dump(payload, temp, ensure_ascii=False, indent=2)
+            temp.write("\n")
+            temp.flush()
+            os.fsync(temp.fileno())
+        os.replace(temp_path, target)
+    finally:
+        if temp_path is not None and temp_path.exists():
+            temp_path.unlink()
+
+
+def load_settings_with_status(path: Path, legacy_path: Path | None = None) -> tuple[dict, str | None]:
+    """Load settings, recover from .bak if primary JSON is corrupt, and report recovery warning."""
     source = path if path.exists() else legacy_path if legacy_path and legacy_path.exists() else None
+    backup_path = path.with_name(f"{path.name}.bak")
     if source is None:
-        return {}
+        if backup_path.is_file():
+            try:
+                restored = _validate_settings(json.loads(backup_path.read_text(encoding="utf-8")))
+                _atomic_write_json(path, restored)
+                return restored, "Файл настроек отсутствовал и был восстановлен из резервной копии (.bak)."
+            except (OSError, UnicodeError, json.JSONDecodeError, ValueError):
+                pass
+        return {}, None
     try:
         raw = json.loads(source.read_text(encoding="utf-8"))
         validated = _validate_settings(raw)
         if source != path or raw != validated:
             save_settings(path, validated)
-        return validated
+        return validated, None
     except (OSError, UnicodeError, json.JSONDecodeError, ValueError):
         try:
             _backup(source, f"corrupt-{time.time_ns()}")
         except OSError:
             pass
-        return {}
+        if source == path and backup_path.is_file():
+            try:
+                restored = _validate_settings(json.loads(backup_path.read_text(encoding="utf-8")))
+                _atomic_write_json(path, restored)
+                return restored, "Повреждённый файл настроек сохранён; параметры восстановлены из .bak."
+            except (OSError, UnicodeError, json.JSONDecodeError, ValueError):
+                return {}, "Повреждены и основной файл настроек, и резервная копия .bak; применены значения по умолчанию."
+        return {}, "Повреждён файл настроек; применены значения по умолчанию."
+
+
+def load_settings(path: Path, legacy_path: Path | None = None) -> dict:
+    """Load settings, migrate legacy location, and recover from valid backup when available."""
+    settings, _ = load_settings_with_status(path, legacy_path)
+    return settings

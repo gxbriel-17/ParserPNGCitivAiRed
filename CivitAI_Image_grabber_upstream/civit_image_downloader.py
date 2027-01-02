@@ -29,6 +29,13 @@ if PROJECT_ROOT not in sys.path:
 from core.validator import validate_image_file, validate_video_file
 from core.api_rate_limiter import ApiRateLimiter, ApiRateLimitPaused
 from core.author_blocklist import AuthorBlocklist, parse_author_entries
+from core.disk_space import (
+    DiskSpaceGuard,
+    DiskSpacePausedError,
+    classify_fs_error,
+    format_bytes_human,
+    is_enospc,
+)
 from core.gallery_recovery import GalleryRecoveryStore
 from core.model_info import write_model_info
 
@@ -428,6 +435,7 @@ class CivitaiDownloader:
         # Repair is dominated by metadata pagination. Keep one shared API
         # request in flight and retain the limiter's 429 backoff/recovery.
         self.api_limiter = ApiRateLimiter(interval=0.4) if getattr(args, "repair_downloads", False) else ApiRateLimiter()
+        self.disk_guard = DiskSpaceGuard()
         self._completed_carousel_posts: set[str] = set()
         self._gallery_failed_image_ids: set[str] = set()
         self.author_blocklist = AuthorBlocklist(
@@ -533,6 +541,13 @@ class CivitaiDownloader:
                 self.logger.debug("Target tracking columns already exist, skipping migration")
         except sqlite3.Error as e:
             self.logger.warning(f"Database migration failed (non-critical): {e}")
+
+    def _get_disk_guard(self) -> DiskSpaceGuard:
+        guard = getattr(self, "disk_guard", None)
+        if guard is None:
+            guard = DiskSpaceGuard()
+            self.disk_guard = guard
+        return guard
 
     async def _get_client(self) -> httpx.AsyncClient:
         """Lazily creates and returns the shared httpx.AsyncClient instance."""
@@ -1430,8 +1445,11 @@ class CivitaiDownloader:
                         return False, None, f"HTTP Client Error {response.status_code} {response.reason_phrase}" # Not retryable
                     response.raise_for_status() # Raises for >=400. Retry logic catches 5xx.
 
-                    # Extension Detection
+                    # Extension Detection & Size Guard
+                    disk_guard = self._get_disk_guard()
                     total_size = int(response.headers.get('content-length', 0))
+                    if total_size > disk_guard.max_file_bytes:
+                        return False, None, f"Response too large ({format_bytes_human(total_size)} > limit)"
                     content_type = response.headers.get("Content-Type", "").split(";")[0].strip().lower()
                     mapping = { "image/png": ".png", "image/jpeg": ".jpeg", "image/jpg": ".jpeg", "image/webp": ".webp", "image/avif": ".avif", "image/gif": ".gif", "video/mp4": ".mp4", "video/webm": ".webm" }
                     file_extension = mapping.get(content_type)
@@ -1476,6 +1494,13 @@ class CivitaiDownloader:
 
                     # Write to a same-volume temporary file, validate it, then expose it atomically.
                     part_path = final_image_path + ".part"
+                    needed_bytes = total_size if total_size > 0 else max(len(header) + 1024 * 1024, 2 * 1024 * 1024)
+                    cap_ok, avail_bytes, req_bytes = disk_guard.reserve(Path(final_dir), needed_bytes)
+                    if not cap_ok:
+                        raise DiskSpacePausedError(
+                            f"Недостаточно места на диске: доступно {format_bytes_human(avail_bytes)}, "
+                            f"требуется минимум {format_bytes_human(req_bytes)}."
+                        )
                     progress_bar = tqdm(total=total_size, unit='B', unit_scale=True, desc=f"DL {os.path.basename(final_image_path)}", leave=False, dynamic_ncols=True)
                     downloaded_size = 0
                     try:
@@ -1484,10 +1509,16 @@ class CivitaiDownloader:
                              for first_chunk in first_chunks:
                                  await file.write(first_chunk)
                                  progress_bar.update(len(first_chunk)); downloaded_size += len(first_chunk)
+                                 if downloaded_size > disk_guard.max_file_bytes:
+                                     raise ValueError(f"Response exceeded max file size ({format_bytes_human(disk_guard.max_file_bytes)})")
                              async for chunk in byte_iter:
                                  await file.write(chunk)
                                  progress_bar.update(len(chunk)); downloaded_size += len(chunk)
-                    finally: progress_bar.close()
+                                 if downloaded_size > disk_guard.max_file_bytes:
+                                     raise ValueError(f"Response exceeded max file size ({format_bytes_human(disk_guard.max_file_bytes)})")
+                    finally:
+                        progress_bar.close()
+                        disk_guard.release(needed_bytes)
 
                     # Final Checks
                     if total_size != 0 and downloaded_size != total_size:
@@ -1525,8 +1556,13 @@ class CivitaiDownloader:
             self.logger.error(f"HTTP error DL {target_url} (final): {e}")
             return False, None, reason
 
+        except DiskSpacePausedError:
+            raise
+
         except OSError as e:
-            reason = f"File system error: {e.__class__.__name__}"
+            if is_enospc(e):
+                raise DiskSpacePausedError("Недостаточно места на диске (ENOSPC). Загрузка приостановлена; прогресс сохранён.") from e
+            _, reason = classify_fs_error(e, final_image_path or base_output_path)
             self.logger.error(f"FS error DL/write {target_url}: {e}", exc_info=True)
             return False, None, reason
 
@@ -3654,6 +3690,15 @@ class CivitaiDownloader:
                         # Bug #52: Run verification for users with known website counts
                         self._run_verification(username, ctx['result_key'])
 
+        except DiskSpacePausedError as disk_err:
+            self.logger.warning(f"Run paused due to disk space: {disk_err}")
+            print(f"\n--- DISK SPACE PAUSE ---")
+            print(f"{disk_err}")
+            print("------------------------")
+            overall_success = False
+            for key, data in self.run_results.items():
+                if data.get('status') in ('Pending', 'Processing', 'Processing Models'):
+                    data.update({'status': 'Paused (Insufficient Disk Space)', 'reason': str(disk_err)})
         except ApiRateLimitPaused as rate_err:
             self.logger.warning(f"Run paused due to API rate limiting: {rate_err}")
             print(f"\n--- API RATE LIMIT PAUSE ---")

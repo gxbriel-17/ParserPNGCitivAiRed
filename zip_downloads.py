@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 from zipfile import ZIP_STORED, ZipFile
 
+from core.disk_space import DiskSpaceGuard, DiskSpacePausedError, classify_fs_error, format_bytes_human
 from core.validator import validate_image_file
 
 
@@ -73,6 +74,14 @@ def create_manifest_zip(source: Path, destination: Path, database: Path, target_
         "images": [record for _, record in entries],
     }
     destination.parent.mkdir(parents=True, exist_ok=True)
+    estimated_zip_bytes = sum(path.stat().st_size for path, _ in entries) + 16 * 1024 * 1024
+    disk_guard = DiskSpaceGuard(safety_reserve_bytes=16 * 1024 * 1024)
+    ok, avail, req = disk_guard.check_capacity(destination.parent, estimated_zip_bytes, include_reservations=False)
+    if not ok:
+        raise DiskSpacePausedError(
+            f"Недостаточно места для создания ZIP: доступно {format_bytes_human(avail)}, "
+            f"требуется примерно {format_bytes_human(req)}."
+        )
     temporary = destination.with_name(destination.name + ".partial")
     try:
         with ZipFile(temporary, "w", compression=ZIP_STORED, allowZip64=True) as archive:
@@ -82,6 +91,9 @@ def create_manifest_zip(source: Path, destination: Path, database: Path, target_
                     _emit_progress(index, len(entries))
             archive.writestr("manifest.json", json.dumps(archive_manifest, ensure_ascii=False, indent=2, sort_keys=True))
         temporary.replace(destination)
+    except OSError as error:
+        _, message = classify_fs_error(error, destination)
+        raise RuntimeError(message) from error
     finally:
         temporary.unlink(missing_ok=True)
     print(f"Created {destination} ({len(entries)} validated tracked images)")

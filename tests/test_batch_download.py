@@ -6,7 +6,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from core.batch_download import (batch_folder, count_images, discover_urls, load_manifest,
+from core.batch_download import (batch_folder, batch_job_fingerprint, count_images,
+                                 discover_urls, load_manifest, load_manifest_with_recovery,
                                  parse_urls, rename_legacy_folder, save_manifest,
                                  source_folder_names, validate_destination)
 from core.contracts import FilterPolicy, JobSpec
@@ -101,3 +102,40 @@ class BatchTests(unittest.TestCase):
                 gui._run_batch(job, plan, root, load_manifest(root), "")
                 self.assertEqual(spawn.call_count, 1)
                 self.assertIn("--max_new_images", spawn.call_args.args[0])
+
+    def test_corrupt_manifest_recovers_from_bak_and_preserves_corrupt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            save_manifest(root, {"version": 2, "completed": {"model:1": {"files": 3}}, "in_progress": {}})
+            save_manifest(root, {"version": 2, "completed": {"model:1": {"files": 3}, "model:2": {"files": 4}}, "in_progress": {}})
+            (root / ".civitai-batch.json").write_text("{corrupt", encoding="utf-8")
+            recovered, warning = load_manifest_with_recovery(root)
+            self.assertEqual(list(recovered["completed"].keys()), ["model:1"])
+            self.assertIsNotNone(warning)
+            self.assertTrue(list(root.glob(".civitai-batch.corrupt.*.json")))
+
+    def test_corrupt_manifest_and_bak_reconstructs_in_progress_from_sqlite(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            folder = batch_folder(root, "555", None, "My Model")
+            (folder / "PG").mkdir(parents=True)
+            img = folder / "PG" / "10.png"
+            img.write_bytes(b"pngdata")
+            db = sqlite3.connect(root / ".batch-tracking.sqlite3")
+            db.execute("CREATE TABLE tracked_images (image_key TEXT PRIMARY KEY, image_id TEXT, quality TEXT, path TEXT, target_type TEXT, target_value TEXT)")
+            db.execute("INSERT INTO tracked_images VALUES ('k1', '10', 'HD', ?, 'model', '555')", (str(img),))
+            db.commit()
+            db.close()
+            (root / ".civitai-batch.json").write_text("{corrupt", encoding="utf-8")
+            (root / ".civitai-batch.json.bak").write_text("{corrupt-bak", encoding="utf-8")
+            recovered, warning = load_manifest_with_recovery(root)
+            self.assertEqual(recovered["completed"], {})
+            self.assertIn("model:555", recovered["in_progress"])
+            self.assertTrue(recovered["in_progress"]["model:555"]["reconstructed"])
+            self.assertIsNotNone(warning)
+
+    def test_batch_job_fingerprint_changes_on_param_change(self):
+        plan = parse_urls("https://civitai.com/models/1")
+        job1 = JobSpec(source="civitai", model_id="1", output_dir="out", image_limit=10)
+        job2 = JobSpec(source="civitai", model_id="1", output_dir="out", image_limit=20)
+        self.assertNotEqual(batch_job_fingerprint(job1, plan), batch_job_fingerprint(job2, plan))

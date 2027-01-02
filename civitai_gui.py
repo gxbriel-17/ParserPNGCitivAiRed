@@ -17,16 +17,18 @@ from tkinter import filedialog, messagebox, scrolledtext, simpledialog, ttk
 from urllib.parse import unquote, urlparse
 
 from core.author_blocklist import AuthorBlocklist
-from core.batch_download import (batch_folder, count_images, discover_urls, load_manifest,
+from core.batch_download import (batch_folder, batch_job_fingerprint, count_images,
+                                 discover_urls, load_manifest, load_manifest_with_recovery,
                                  parse_urls, rename_legacy_folder, save_manifest,
                                  source_folder_names, validate_destination)
 from core.civitai_url import parse_civitai_model_url
 from core.blocklist import BlocklistConfig, MALE_STRICT_CATEGORY
 from core.contracts import FilterPolicy, JobSpec
+from core.disk_space import forecast_volume_requirements, format_bytes_human, free_bytes
 from core.downloader_args import build_downloader_args
 from core.http_security import CivitaiApiRedirectHandler
 from core.gui_shortcuts import install_shortcuts
-from core.settings_store import load_settings, save_settings
+from core.settings_store import load_settings_with_status, save_settings
 
 
 APP_DIR = Path(__file__).resolve().parent
@@ -123,6 +125,7 @@ class CivitaiGui:
         self.cancel_requested = False
         self.target_key = ""
         self.resolved_folder_titles: dict[tuple[str, str | None], str] = {}
+        self.settings_recovery_warning: str | None = None
         self.settings = self._load_settings()
 
         self.url_var = tk.StringVar(value=self.settings.get("url", ""))
@@ -167,6 +170,9 @@ class CivitaiGui:
         self.progress_text_var = tk.StringVar(value="Ожидание запуска")
 
         self._build_ui()
+        if self.settings_recovery_warning:
+            self._append_log(f"[Восстановление настроек] {self.settings_recovery_warning}")
+            self.status_var.set(self.settings_recovery_warning)
         self._log_search_term = ""
         self._log_search_position = "1.0"
         install_shortcuts(self.root, {
@@ -179,7 +185,9 @@ class CivitaiGui:
 
     def _load_settings(self) -> dict:
         legacy_path = LEGACY_SETTINGS if SETTINGS != LEGACY_SETTINGS else None
-        return load_settings(SETTINGS, legacy_path)
+        settings, warning = load_settings_with_status(SETTINGS, legacy_path)
+        self.settings_recovery_warning = warning
+        return settings
 
     def _save_settings(self) -> bool:
         self.settings.update({
@@ -654,12 +662,18 @@ class CivitaiGui:
                     raise ValueError("Укажи исходную папку и папку назначения.")
                 dest = Path(destination.get()).expanduser().resolve()
                 validate_destination(Path(source.get()), dest)
-                if dest.exists() and any(dest.iterdir()) and not (dest / ".civitai-batch.json").is_file():
+                has_batch_state = any(
+                    (dest / name).is_file()
+                    for name in (".civitai-batch.json", ".civitai-batch.json.bak", ".batch-tracking.sqlite3")
+                )
+                if dest.exists() and any(dest.iterdir()) and not has_batch_state:
                     raise ValueError("Выбери пустую папку или папку с состоянием предыдущей пакетной загрузки.")
                 cap = int(limit.get())
                 if not 0 <= cap <= 100000:
                     raise ValueError("Лимит должен быть от 0 до 100000.")
-                manifest = load_manifest(dest)
+                manifest, manifest_warning = load_manifest_with_recovery(dest)
+                if manifest_warning:
+                    self.events.put(("log", f"[Восстановление очереди] {manifest_warning}"))
                 folder_names = source_folder_names(Path(source.get()).expanduser())
                 previous = self.url_var.get()
                 try:
@@ -670,6 +684,33 @@ class CivitaiGui:
                 job = replace(job, output_dir=str(dest), image_limit=cap, redownload=False,
                               restart_scan=False, verify_existing_posts=False, create_zip=False,
                               version_distribution="balanced")
+                fingerprint = batch_job_fingerprint(job, plan)
+                prev_fp = manifest.get("fingerprint")
+                if prev_fp and prev_fp != fingerprint:
+                    if not messagebox.askyesno(
+                        "Изменились параметры",
+                        "Параметры пакетной загрузки отличаются от сохранённого состояния очереди.\n"
+                        "Завершённые ранее модели останутся пропущенными; продолжить с новыми настройками?",
+                        parent=win,
+                    ):
+                        return
+                manifest["fingerprint"] = fingerprint
+                manifest["plan"] = [[m_id, v_id, u] for m_id, v_id, u in plan]
+                remaining_models = sum(
+                    1 for m_id, v_id, _ in plan
+                    if f"{'modelVersion' if v_id else 'model'}:{v_id or m_id}" not in manifest.get("completed", {})
+                )
+                if cap > 0 and remaining_models > 0:
+                    forecast = forecast_volume_requirements(dest, remaining_models * cap, concurrent_workers=job.workers)
+                    if not forecast["sufficient"]:
+                        if not messagebox.askyesno(
+                            "Мало места на диске",
+                            f"Свободно на диске: {format_bytes_human(int(forecast['free_bytes']))}\n"
+                            f"Ориентировочная оценка (с резервом): {format_bytes_human(int(forecast['estimated_total_bytes']))}\n\n"
+                            "Всё равно запустить пакетную загрузку?",
+                            parent=win,
+                        ):
+                            return
             except (ValueError, OSError, TypeError) as error:
                 messagebox.showerror("Пакетная загрузка", str(error), parent=win)
                 return
@@ -781,7 +822,7 @@ class CivitaiGui:
                 self.events.put(("batch-status", number, len(plan), model_id, existing))
                 if self.cancel_requested:
                     break
-                progress[key] = {"primary": primary_before}
+                progress[key] = {"primary": primary_before, "folder": str(folder), "status": "running"}
                 save_manifest(dest, manifest)
                 last_save = time.monotonic()
                 self.process = subprocess.Popen([str(PYTHON), "-u", str(DOWNLOADER), *args],
@@ -810,12 +851,18 @@ class CivitaiGui:
                 self.process = None
                 save_manifest(dest, manifest)
                 if self.cancel_requested:
+                    progress[key]["status"] = "cancelled"
+                    save_manifest(dest, manifest)
                     break
                 if code:
                     failures += 1
+                    progress[key]["status"] = f"failed:{code}"
+                    manifest.setdefault("failed", {})[key] = {"code": code, "url": url, "folder": str(folder)}
+                    save_manifest(dest, manifest)
                     self.events.put(("log", f"Модель {model_id}: код {code}. Продолжаю очередь."))
                     continue
-                manifest["completed"][key] = {"files": count_images(folder), "url": url}
+                manifest.setdefault("failed", {}).pop(key, None)
+                manifest["completed"][key] = {"files": count_images(folder), "url": url, "folder": str(folder)}
                 progress.pop(key, None)
                 save_manifest(dest, manifest)
             self.events.put(("cancelled",) if self.cancel_requested else

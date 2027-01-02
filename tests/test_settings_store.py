@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from core.settings_store import load_settings, save_settings
+from core.settings_store import load_settings, load_settings_with_status, save_settings
 
 
 class SettingsStoreTests(unittest.TestCase):
@@ -74,6 +74,31 @@ class SettingsStoreTests(unittest.TestCase):
                 save_settings(path, {"browsing_levels": [0]})
             with self.assertRaises(ValueError):
                 save_settings(path, {"skip_buzz": "yes"})
+
+    def test_corrupt_primary_recovers_from_valid_bak_and_preserves_corrupt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "settings.json"
+            save_settings(path, {"url": "https://civitai.com/models/10", "workers": 4})
+            save_settings(path, {"url": "https://civitai.com/models/20", "workers": 6})
+            # Corrupt primary; valid .bak has models/10
+            path.write_text("{corrupt-json", encoding="utf-8")
+            restored, warning = load_settings_with_status(path)
+            self.assertEqual(restored["url"], "https://civitai.com/models/10")
+            self.assertEqual(restored["workers"], 4)
+            self.assertIsNotNone(warning)
+            self.assertTrue(list(path.parent.glob("settings.json.corrupt-*")))
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["url"], "https://civitai.com/models/10")
+
+    def test_corrupt_primary_and_corrupt_bak_falls_back_to_defaults_with_warning(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "settings.json"
+            save_settings(path, {"url": "first"})
+            save_settings(path, {"url": "second"})
+            path.write_text("{broken-primary", encoding="utf-8")
+            path.with_name("settings.json.bak").write_text("{broken-bak", encoding="utf-8")
+            restored, warning = load_settings_with_status(path)
+            self.assertEqual(restored, {})
+            self.assertIsNotNone(warning)
 
 
 if __name__ == "__main__":
