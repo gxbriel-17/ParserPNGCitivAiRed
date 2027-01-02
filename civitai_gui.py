@@ -26,6 +26,7 @@ from core.contracts import FilterPolicy, JobSpec
 from core.downloader_args import build_downloader_args
 from core.http_security import CivitaiApiRedirectHandler
 from core.gui_shortcuts import install_shortcuts
+from core.model_title import fetch_civitai_folder_title
 from core.settings_store import load_settings, save_settings
 
 
@@ -75,28 +76,6 @@ def _write_model_info_file(folder: Path, url: str, model_id: str | None = None, 
     if version_id:
         lines.append(f"Version ID: {version_id}")
     (folder / "model_info.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
-
-
-def fetch_civitai_folder_title(model_id: str, version_id: str | None, api_key: str = "") -> str:
-    """Resolve the display name used for the output folder, with URL fallback."""
-    try:
-        headers = {"User-Agent": "Civitai-Gallery-Downloader/1.0"}
-        if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
-        request = urllib.request.Request(f"https://civitai.com/api/v1/models/{model_id}", headers=headers)
-        with urllib.request.build_opener(CivitaiApiRedirectHandler()).open(request, timeout=8) as response:
-            model = json.loads(response.read().decode("utf-8"))
-        title = str(model.get("name") or "").strip()
-        if version_id:
-            for version in model.get("modelVersions", []):
-                if str(version.get("id")) == version_id:
-                    title = str(version.get("name") or title).strip()
-                    break
-        if title:
-            return title
-    except (OSError, ValueError, TypeError, AttributeError):
-        pass
-    return ""
 
 
 def parse_model_url(value: str) -> tuple[str, str | None]:
