@@ -23,7 +23,8 @@ _ENUMS = {
     "period": {"AllTime", "Year", "Month", "Week", "Day"},
     "orientation": {"Любая", "Портрет", "Альбом", "Квадрат"},
     "gender": {"Любой", "Только девушки", "Только парни"},
-    "version_distribution": {"combined", "balanced"},
+    "version_distribution": {"combined", "balanced", "newest_first"},
+    "batch_version_distribution": {"combined", "balanced", "newest_first"},
 }
 
 

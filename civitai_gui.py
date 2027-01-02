@@ -45,8 +45,18 @@ def _resolve_settings_path() -> Path:
 
 
 SETTINGS = _resolve_settings_path()
-VERSION_DISTRIBUTION_LABELS = {"combined": "Общая галерея", "balanced": "Равномерно по версиям"}
+VERSION_DISTRIBUTION_LABELS = {
+    "combined": "Все версии вместе",
+    "balanced": "Равномерно по версиям",
+    "newest_first": "Сначала новые версии",
+}
 VERSION_DISTRIBUTION_VALUES = {label: key for key, label in VERSION_DISTRIBUTION_LABELS.items()}
+VERSION_DISTRIBUTION_VALUES["Общая галерея"] = "combined"
+VERSION_DISTRIBUTION_DESCRIPTIONS = {
+    "combined": "Скачивание из общей галереи модели без приоритета отдельных версий.",
+    "balanced": "Распределение заданного количества изображений между версиями модели.",
+    "newest_first": "Последовательно от новейшей опубликованной версии к старейшей до лимита.",
+}
 LEGACY_SETTINGS = APP_DIR / "civitai_gui_settings.json"
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".avif"}
 
@@ -354,11 +364,32 @@ class CivitaiGui:
         presets.grid(row=7, column=1, sticky="w", pady=4)
         for title, levels in (("SFW", (1, 2)), ("Без XXX", (1, 2, 4, 8)), ("Все", (1, 2, 4, 8, 16))):
             ttk.Button(presets, text=title, command=lambda levels=levels: self._set_rating_preset(levels)).pack(side="left", padx=(0, 4))
-        label(g, "Версии").grid(row=8, column=0, sticky="w", pady=4)
-        ttk.Combobox(g, textvariable=self.version_distribution_var, state="readonly",
-                     values=tuple(VERSION_DISTRIBUTION_LABELS.values())).grid(row=8, column=1, sticky="ew", pady=4)
-        ttk.Label(g, text="Для ссылки на всю модель",
-                  style="Hint.TLabel").grid(row=9, column=1, sticky="w")
+        label(g, "Стратегия скачивания").grid(row=8, column=0, sticky="w", pady=4)
+        strategy_box = ttk.Combobox(
+            g,
+            textvariable=self.version_distribution_var,
+            state="readonly",
+            values=tuple(VERSION_DISTRIBUTION_LABELS.values()),
+        )
+        strategy_box.grid(row=8, column=1, sticky="ew", pady=4)
+        self.strategy_desc_var = tk.StringVar(
+            value=VERSION_DISTRIBUTION_DESCRIPTIONS.get(
+                VERSION_DISTRIBUTION_VALUES.get(self.version_distribution_var.get(), "combined"),
+                VERSION_DISTRIBUTION_DESCRIPTIONS["combined"],
+            )
+        )
+        strategy_box.bind(
+            "<<ComboboxSelected>>",
+            lambda _e: self.strategy_desc_var.set(
+                VERSION_DISTRIBUTION_DESCRIPTIONS.get(
+                    VERSION_DISTRIBUTION_VALUES.get(self.version_distribution_var.get(), "combined"),
+                    "",
+                )
+            ),
+        )
+        ttk.Label(g, textvariable=self.strategy_desc_var, style="Hint.TLabel", wraplength=260).grid(
+            row=9, column=1, sticky="w"
+        )
 
         extra, e = card(cards, "04  Дополнительные фильтры")
         e.columnconfigure(0, weight=1)
@@ -643,6 +674,20 @@ class CivitaiGui:
         ttk.Label(frame, textvariable=note).grid(row=4, column=1, columnspan=2, sticky="w")
         ttk.Label(frame, text="Лимит на модель (0 — все)").grid(row=5, column=0, sticky="w")
         ttk.Spinbox(frame, from_=0, to=100000, textvariable=limit, width=12).grid(row=5, column=1, sticky="w", padx=6)
+        batch_strategy_var = tk.StringVar(
+            value=VERSION_DISTRIBUTION_LABELS.get(
+                self.settings.get("batch_version_distribution", "balanced"),
+                VERSION_DISTRIBUTION_LABELS["balanced"],
+            )
+        )
+        ttk.Label(frame, text="Стратегия скачивания").grid(row=5, column=2, sticky="w", padx=(8, 0))
+        ttk.Combobox(
+            frame,
+            textvariable=batch_strategy_var,
+            state="readonly",
+            values=tuple(VERSION_DISTRIBUTION_LABELS.values()),
+            width=24,
+        ).grid(row=5, column=2, sticky="e", pady=2)
         ttk.Label(frame, text="Используются фильтры главного окна. Карусели завершаются сверх лимита.\nИсходная коллекция сохраняется. ZIP в пакетном режиме отключён.",
                   wraplength=590).grid(row=6, column=0, columnspan=3, sticky="w", pady=8)
         def start_batch():
@@ -667,13 +712,19 @@ class CivitaiGui:
                     job = self._build_job()
                 finally:
                     self.url_var.set(previous)
+                selected_batch_strategy = VERSION_DISTRIBUTION_VALUES.get(batch_strategy_var.get(), "balanced")
                 job = replace(job, output_dir=str(dest), image_limit=cap, redownload=False,
                               restart_scan=False, verify_existing_posts=False, create_zip=False,
-                              version_distribution="balanced")
+                              version_distribution=selected_batch_strategy)
             except (ValueError, OSError, TypeError) as error:
                 messagebox.showerror("Пакетная загрузка", str(error), parent=win)
                 return
-            self.settings.update(batch_source=source.get(), batch_destination=str(dest), batch_limit=str(cap))
+            self.settings.update(
+                batch_source=source.get(),
+                batch_destination=str(dest),
+                batch_limit=str(cap),
+                batch_version_distribution=selected_batch_strategy,
+            )
             self._save_settings()
             api_key = self.api_key_var.get().strip()
             self.api_key_var.set("")

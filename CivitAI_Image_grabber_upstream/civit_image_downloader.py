@@ -31,6 +31,7 @@ from core.api_rate_limiter import ApiRateLimiter, ApiRateLimitPaused
 from core.author_blocklist import AuthorBlocklist, parse_author_entries
 from core.gallery_recovery import GalleryRecoveryStore
 from core.model_info import write_model_info
+from core.strategies import ModelVersionMeta, sort_versions_newest_first
 
 # Color Code
 RED = "\033[91m"
@@ -307,6 +308,8 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--max_images", type=int, default=None, help="Maximum number of images to download (default: unlimited).")
     parser.add_argument("--max_new_images", type=int, default=None, help="Maximum number of newly downloaded images, excluding already tracked images.")
     parser.add_argument("--balanced_versions", action="store_true", help="Distribute new downloads across model versions.")
+    parser.add_argument("--version_strategy", choices=["combined", "balanced", "newest_first"], default=None,
+                        help="Version traversal strategy for model downloads.")
     parser.add_argument("--separate_carousel_quota", action="store_true",
                         help="Count carousel completion frames separately from the new-image quota.")
     parser.add_argument("--verify_existing_posts", action="store_true", help="Check previously downloaded posts for missing frames.")
@@ -1747,19 +1750,27 @@ class CivitaiDownloader:
         except OSError:
             self.logger.warning("Could not write model information to %s", target_dir, exc_info=True)
 
-    async def _get_model_versions(self, model_id: str) -> List[Tuple[int, str]]:
-        """Returns modelVersionId and version name for a model ID."""
+    async def _get_model_versions_with_meta(self, model_id: str) -> List[ModelVersionMeta]:
+        """Returns sorted-raw published version metadata (including publishedAt) for a model ID."""
         data = await self._source_model_details(model_id)
-        if not data:
+        if not data or 'error' in data:
             return []
-        if 'error' in data:
-            return []
-        versions = []
+        result: List[ModelVersionMeta] = []
         for version in data.get('modelVersions', []):
             version_id = version.get('id')
             if isinstance(version_id, int):
-                versions.append((version_id, version.get('name') or f"version_{version_id}"))
-        return versions
+                result.append(ModelVersionMeta(
+                    version_id=version_id,
+                    name=version.get('name') or f"version_{version_id}",
+                    published_at=version.get('publishedAt') if isinstance(version.get('publishedAt'), str) else None,
+                    created_at=version.get('createdAt') if isinstance(version.get('createdAt'), str) else None,
+                    status=version.get('status') if isinstance(version.get('status'), str) else None,
+                ))
+        return result
+
+    async def _get_model_versions(self, model_id: str) -> List[Tuple[int, str]]:
+        """Returns modelVersionId and version name for a model ID."""
+        return [(v.version_id, v.name) for v in await self._get_model_versions_with_meta(model_id)]
         
     # --- Mode Execution Logic ---
     async def _process_api_items(self, items: List[Dict[str, Any]], target_dir: str, mode_specific_info: Optional[Dict] = None, parent_result_key: Optional[str] = None, model_id: Optional[int] = None) -> None:
@@ -2947,6 +2958,75 @@ class CivitaiDownloader:
             self.logger.info(f"Gallery staging folder retained for recovery: {staging_dir}")
         return total
 
+    async def _run_newest_first_model_download(self, model_id, target_dir, context, common_params):
+        """Traverse model versions strictly from newest publishedAt to oldest until limit or exhaustion."""
+        raw_versions = await self._get_model_versions_with_meta(model_id)
+        versions = sort_versions_newest_first(raw_versions)
+        if not versions:
+            raise RuntimeError(f"Could not resolve versions for model {model_id}.")
+        os.makedirs(target_dir, exist_ok=True)
+        store = GalleryRecoveryStore(target_dir)
+        try:
+            incoming = os.path.join(target_dir, ".incoming")
+            os.makedirs(incoming, exist_ok=True)
+            await self._recover_incoming(incoming, target_dir, store, context)
+        finally:
+            store.close()
+        if self.allow_redownload == 1 and ":" in context:
+            target_type, target_value = context.split(":", 1)
+            self.clear_target_history(target_type, target_value)
+
+        limit = self.max_new_images
+        total = 0
+        states: Dict[int, Dict[str, Any]] = {}
+        total_versions = len(versions)
+        self.logger.info("Newest-first strategy: %s versions, new-image limit %s", total_versions, limit or "unlimited")
+        try:
+            for pos, version in enumerate(versions, start=1):
+                if limit and self._quota_count() >= limit:
+                    break
+                if self.max_images and self.images_downloaded_count >= self.max_images:
+                    break
+                state = {"name": version.name, "exhausted": False, "visited": False, "gallery_items": []}
+                states[version.version_id] = state
+                params = dict(common_params)
+                params.pop("modelId", None)
+                params["modelVersionId"] = version.version_id
+                pub_label = version.published_at[:10] if version.published_at else "дата неизвестна"
+                primary_now = getattr(self, "primary_images_downloaded_count", self._quota_count())
+                extra_now = max(0, self.new_images_downloaded_count - primary_now)
+                limit_label = str(limit) if limit else "∞"
+                self.logger.info(
+                    "%s · %d из %d (%s) | Основные: %d / %s | Карусели: +%d",
+                    version.name, pos, total_versions, pub_label, primary_now, limit_label, extra_now,
+                )
+                total += await self._run_model_version_gallery_download(
+                    self._image_api_url(**params),
+                    target_dir,
+                    {
+                        "_balanced": True,
+                        "_balance_resume": True,
+                        "_new_limit": limit,
+                        "_balance_state": state,
+                        "_page_budget": None,
+                    },
+                    context,
+                    version.version_id,
+                )
+                if limit and self._quota_count() >= limit:
+                    break
+        finally:
+            items = {
+                str(item["id"]): item
+                for state in states.values()
+                for item in state["gallery_items"]
+                if item.get("id")
+            }
+            if items:
+                await self._organize_model_gallery(target_dir, list(items.values()), context)
+                await self._move_legacy_model_previews(target_dir)
+        return total
+
     async def _run_model_id_download(self, model_id: str, target_dir: str, parent_result_key: str) -> int:
         """Traverse the model gallery once, across all versions in API sort order."""
         params = {
@@ -2974,7 +3054,13 @@ class CivitaiDownloader:
         if audit_count and self.max_new_images and self._quota_count() >= self.max_new_images:
             self._mark_gallery_limit_reached(parent_result_key)
             return audit_count
-        if getattr(self.args, "balanced_versions", False):
+        strategy = getattr(self.args, "version_strategy", None)
+        if not strategy:
+            strategy = "balanced" if getattr(self.args, "balanced_versions", False) else "combined"
+        if strategy == "newest_first":
+            self._write_model_info_txt(target_dir, model_id=model_id)
+            return audit_count + await self._run_newest_first_model_download(model_id, target_dir, parent_result_key, params)
+        if strategy == "balanced":
             self._write_model_info_txt(target_dir, model_id=model_id)
             return audit_count + await self._run_balanced_model_download(model_id, target_dir, parent_result_key, params)
         if not os.path.isfile(os.path.join(target_dir, "model_info.txt")):
@@ -3058,6 +3144,75 @@ class CivitaiDownloader:
             # Organize once after all turns, retaining the shared image-ID deduplication.
             items = {str(item["id"]): item for state in states.values()
                      for item in state["gallery_items"] if item.get("id")}
+            if items:
+                await self._organize_model_gallery(target_dir, list(items.values()), context)
+                await self._move_legacy_model_previews(target_dir)
+        return total
+
+    async def _run_newest_first_model_download(self, model_id, target_dir, context, common_params):
+        """Traverse model versions strictly from newest publishedAt to oldest until limit or exhaustion."""
+        raw_versions = await self._get_model_versions_with_meta(model_id)
+        versions = sort_versions_newest_first(raw_versions)
+        if not versions:
+            raise RuntimeError(f"Could not resolve versions for model {model_id}.")
+        os.makedirs(target_dir, exist_ok=True)
+        store = GalleryRecoveryStore(target_dir)
+        try:
+            incoming = os.path.join(target_dir, ".incoming")
+            os.makedirs(incoming, exist_ok=True)
+            await self._recover_incoming(incoming, target_dir, store, context)
+        finally:
+            store.close()
+        if self.allow_redownload == 1 and ":" in context:
+            target_type, target_value = context.split(":", 1)
+            self.clear_target_history(target_type, target_value)
+
+        limit = self.max_new_images
+        total = 0
+        states: Dict[int, Dict[str, Any]] = {}
+        total_versions = len(versions)
+        self.logger.info("Newest-first strategy: %s versions, new-image limit %s", total_versions, limit or "unlimited")
+        try:
+            for pos, version in enumerate(versions, start=1):
+                if limit and self._quota_count() >= limit:
+                    break
+                if self.max_images and self.images_downloaded_count >= self.max_images:
+                    break
+                state = {"name": version.name, "exhausted": False, "visited": False, "gallery_items": []}
+                states[version.version_id] = state
+                params = dict(common_params)
+                params.pop("modelId", None)
+                params["modelVersionId"] = version.version_id
+                pub_label = version.published_at[:10] if version.published_at else "дата неизвестна"
+                primary_now = getattr(self, "primary_images_downloaded_count", self._quota_count())
+                extra_now = max(0, self.new_images_downloaded_count - primary_now)
+                limit_label = str(limit) if limit else "∞"
+                self.logger.info(
+                    "%s · %d из %d (%s) | Основные: %d / %s | Карусели: +%d",
+                    version.name, pos, total_versions, pub_label, primary_now, limit_label, extra_now,
+                )
+                total += await self._run_model_version_gallery_download(
+                    self._image_api_url(**params),
+                    target_dir,
+                    {
+                        "_balanced": True,
+                        "_balance_resume": True,
+                        "_new_limit": limit,
+                        "_balance_state": state,
+                        "_page_budget": None,
+                    },
+                    context,
+                    version.version_id,
+                )
+                if limit and self._quota_count() >= limit:
+                    break
+        finally:
+            items = {
+                str(item["id"]): item
+                for state in states.values()
+                for item in state["gallery_items"]
+                if item.get("id")
+            }
             if items:
                 await self._organize_model_gallery(target_dir, list(items.values()), context)
                 await self._move_legacy_model_previews(target_dir)

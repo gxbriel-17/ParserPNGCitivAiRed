@@ -19,7 +19,7 @@ ALLOWED_GENDERS = frozenset({"any", "female_only", "male_only"})
 ALLOWED_QUALITIES = frozenset({"original", "sd"})
 ALLOWED_SORTS = frozenset({"Most Reactions", "Most Comments", "Most Collected", "Newest", "Oldest", "Random"})
 ALLOWED_PERIODS = frozenset({"AllTime", "Year", "Month", "Week", "Day"})
-ALLOWED_VERSION_DISTRIBUTIONS = frozenset({"combined", "balanced"})
+ALLOWED_VERSION_DISTRIBUTIONS = frozenset({"combined", "balanced", "newest_first"})
 
 
 def _normalize_terms(values: Tuple[str, ...]) -> Tuple[str, ...]:
