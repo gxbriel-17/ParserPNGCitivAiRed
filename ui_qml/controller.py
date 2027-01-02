@@ -1341,6 +1341,27 @@ class AppController(QObject):
         self._start_qprocess(sys.executable, args)
 
     @Slot()
+    def startCollectionAudit(self):
+        if self._running:
+            return
+        root = Path(self._output_dir.strip() or APP_DIR / "downloads").expanduser().resolve()
+        if not root.is_dir():
+            self.toastRequested.emit("Папка коллекции не найдена.", "error")
+            return
+        report = self._settings_path.parent / "audit-reports" / (datetime.now().strftime("%Y%m%d-%H%M%S-%f") + ".json")
+        self._pending_zip_args = None
+        self._reset_run_metrics("Аудит коллекции", "Проверка без изменения файлов", False, 100.0)
+        self._run_mode = "audit"
+        self._current_run_meta = {"modelName": "Аудит коллекции", "targetUrl": str(root), "recoveryStatus": "Проверка"}
+        self.logModel.append(f"Проверка: {root} · отчёт: {report}")
+        args = ["-u", str(APP_DIR / "tools" / "audit_collection.py"), str(root),
+                "--report", str(report)]
+        tracking = REPO_DIR / "tracking_database.sqlite"
+        if tracking.is_file():
+            args += ["--tracking", str(tracking)]
+        self._start_qprocess(sys.executable, args)
+
+    @Slot()
     def startCarouselRepair(self) -> None:
         if self._running:
             return

@@ -84,6 +84,12 @@ ColumnLayout {
             }
             Item { Layout.fillWidth: true }
             AppButton {
+                text: "Проверить коллекцию"
+                tooltipText: "Проверить папку сохранения без изменения файлов. Отчёт появится в журнале."
+                enabled: !controller.running
+                onClicked: controller.startCollectionAudit()
+            }
+            AppButton {
                 text: "Восстановить карусели"
                 enabled: !controller.running
                 onClicked: controller.startCarouselRepair()
