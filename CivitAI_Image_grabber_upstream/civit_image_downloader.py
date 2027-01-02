@@ -3404,6 +3404,9 @@ class CivitaiDownloader:
         versions_found: List[Tuple[int, str, int, str]] = []
         version_ids_seen: set[int] = set()
         MAX_SEARCH_PAGES = 500 # Define the limit as a constant (or make configurable?)
+        if not hasattr(self, "_incomplete_tag_searches"):
+            self._incomplete_tag_searches = {}
+        self._incomplete_tag_searches.pop(tag_query, None)
 
         self.logger.info(f"Searching for models with tag: '{tag_query}' (Max pages: {MAX_SEARCH_PAGES})")
         client = await self._get_client()
@@ -3414,7 +3417,7 @@ class CivitaiDownloader:
         while url:
              page_count += 1
              
-             if page_count >= MAX_SEARCH_PAGES:
+             if page_count > MAX_SEARCH_PAGES:
                  # Improved logging and console message
                  limit_msg = f"Tag search for '{tag_query}' reached maximum page limit ({MAX_SEARCH_PAGES})."
                  warn_msg = f"{limit_msg} This usually indicates an invalid tag returning too many results. Aborting search for this tag."
@@ -3427,7 +3430,10 @@ class CivitaiDownloader:
                  self._incomplete_tag_searches[tag_query] = "page_limit"
                  break # Preserve partial results at the page limit
 
-             if url in visited_search_urls: self.logger.warning(f"Model search loop detected: {url}"); break
+             if url in visited_search_urls:
+                 self.logger.warning(f"Model search loop detected: {url}")
+                 self._incomplete_tag_searches[tag_query] = "pagination_loop"
+                 break
              visited_search_urls.add(url)
 
              try:
@@ -3484,7 +3490,9 @@ class CivitaiDownloader:
              except ApiRateLimitPaused:
                  raise
              except Exception as e: # Catch final exceptions from helper
-                 self.logger.error(f"Error processing model search page {url} for '{tag_query}': {e}"); url = None; break
+                 self.logger.error(f"Error processing model search page {url} for '{tag_query}': {e}")
+                 self._incomplete_tag_searches[tag_query] = f"processing_error_page_{page_count}"
+                 break
 
         # Return results only if validation passed (implicitly, because we return [] early if it fails)
         self.logger.info(f"Found {len(versions_found)} unique model versions for tag '{tag_query}' after {page_count} pages.")
@@ -3597,13 +3605,20 @@ class CivitaiDownloader:
                          # 1. Search for models matching the tag query
                          # This function now returns List[Tuple[int, str]] or []
                          found_versions = await self._search_models_by_tag(tag_query) # Retries handled inside
+                         search_issue = getattr(self, "_incomplete_tag_searches", {}).get(tag_query)
+                         if search_issue:
+                             overall_success = False
 
                          # 2. Handle case where no models are found (or search aborted)
                          if not found_versions:
                              self.logger.warning(f"No models found or processed for tag '{tag}'.")
                              # Update status if not already set (e.g., by validation failure in _search..)
                              if self.run_results[result_key]['status'] == 'Pending':                                 
-                                 self.run_results[result_key]['status'] = 'Completed (No Models Found or Invalid Tag)' # <-- Use this string
+                                 self.run_results[result_key]['status'] = (
+                                     'Failed (Search incomplete)' if search_issue else 'Completed (No Models Found or Invalid Tag)'
+                                 )
+                                 if search_issue:
+                                     self.run_results[result_key]['reason'] = search_issue
                              continue # Skip to the next tag in the list
 
                          # 3. Store model mapping for CSV summary
@@ -3678,7 +3693,9 @@ class CivitaiDownloader:
                          # Mark the overall tag processing as completed ONLY IF no critical error occurred within this try block
                          # Individual model statuses are updated within _run_paginated_download
                          if self.run_results[result_key]['status'] == 'Processing Models': # Avoid overwriting Failed status
-                            self.run_results[result_key]['status'] = 'Completed'
+                            self.run_results[result_key]['status'] = 'Failed (Search incomplete)' if search_issue else 'Completed'
+                            if search_issue:
+                                self.run_results[result_key]['reason'] = search_issue
 
                      except ApiRateLimitPaused:
                          raise

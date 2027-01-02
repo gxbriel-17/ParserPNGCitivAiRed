@@ -7,6 +7,24 @@ import time
 from pathlib import Path
 
 
+def _filter_metadata(item):
+    """Keep only the generation fields used by local filters and metadata checks."""
+    meta = item.get("meta")
+    if isinstance(meta, dict) and isinstance(meta.get("meta"), dict):
+        meta = meta["meta"]
+    if isinstance(meta, dict):
+        kept = {key: meta[key] for key in ("prompt", "Model", "seed")
+                if key in meta and isinstance(meta[key], (str, int, float))}
+        if kept:
+            yield "meta", kept
+    stats = item.get("stats")
+    if isinstance(stats, dict):
+        kept = {key: stats[key] for key in ("likeCount", "heartCount", "laughCount", "cryCount")
+                if type(stats.get(key)) is int and stats[key] >= 0}
+        if kept:
+            yield "stats", kept
+
+
 class GalleryRecoveryStore:
     CACHE_TTL = 24 * 60 * 60
 
@@ -58,14 +76,22 @@ class GalleryRecoveryStore:
             data = {key: item.get(key) for key in (
                 "id", "postId", "username", "userId", "modelId", "modelVersionIds", "modelVersionId", "browsingLevel", "nsfwLevel", "url", "type", "width", "height", "provenance"
             ) if item.get(key) is not None}
+            data.update(_filter_metadata(item))
             post_id = str(item["postId"]) if item.get("postId") is not None else None
             rows.append((str(item["id"]), json.dumps(data, ensure_ascii=False), post_id))
         with self.connection:
             for image_id, payload, post_id in rows:
                 existing = self.connection.execute("SELECT payload FROM images WHERE image_id=?", (image_id,)).fetchone()
                 merged = json.loads(existing[0]) if existing else {}
-                merged.update({key: value for key, value in json.loads(payload).items()
-                               if value is not None and value != "" and value != []})
+                for key, value in json.loads(payload).items():
+                    if value is None or value == "" or value == []:
+                        continue
+                    if key in ("meta", "stats") and isinstance(value, dict):
+                        previous = merged.get(key)
+                        previous = previous if isinstance(previous, dict) else {}
+                        merged[key] = {**previous, **{k: v for k, v in value.items() if v != ""}}
+                    else:
+                        merged[key] = value
                 post_id = str(merged["postId"]) if merged.get("postId") is not None else post_id
                 self.connection.execute(
                     "INSERT INTO images (image_id,payload,post_id) VALUES (?,?,?) "

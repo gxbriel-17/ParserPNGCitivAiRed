@@ -18,6 +18,22 @@ from core.gallery_recovery import GalleryRecoveryStore
 
 
 class GalleryRecoveryTests(unittest.TestCase):
+    def test_recovery_preserves_filter_metadata_on_partial_updates(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = GalleryRecoveryStore(directory)
+            try:
+                store.remember_images([{"id": 1, "postId": 7, "meta": {"meta": {
+                    "prompt": "dragon", "seed": 42, "large_unused_field": "ignored"}},
+                    "stats": {"likeCount": 10, "heartCount": 3}}], "scope")
+                store.remember_images([{"id": 1, "meta": {"prompt": "", "Model": "example"},
+                                        "stats": {"likeCount": 12}}], "scope")
+                item = store.gallery_images("scope")[0]
+                self.assertEqual(item["postId"], 7)
+                self.assertEqual(item["meta"], {"prompt": "dragon", "seed": 42, "Model": "example"})
+                self.assertEqual(item["stats"], {"likeCount": 12, "heartCount": 3})
+            finally:
+                store.close()
+
     def test_validated_post_cache_reused_across_scopes_and_local_file_check(self):
         async def run(directory):
             root = Path(directory)

@@ -5,6 +5,7 @@ import ".."
 Rectangle {
     id: panel
     property bool logExpanded: false
+    property bool filtersExpanded: false
     signal toggleLog()
     Layout.fillWidth: true
     color: Theme.chromeBg
@@ -180,6 +181,21 @@ Rectangle {
             Layout.fillWidth: true
             text: controller.statusText
             elide: Text.ElideRight
+            color: Theme.textSecondary
+            font.family: Theme.fontFamily
+            font.pixelSize: Theme.fontCaption
+        }
+        AppButton {
+            visible: controller.filterSummary.length > 0
+            variant: "ghost"
+            text: panel.filtersExpanded ? "Скрыть статистику фильтров ▾" : "Статистика фильтров ▴"
+            onClicked: panel.filtersExpanded = !panel.filtersExpanded
+        }
+        Text {
+            visible: panel.filtersExpanded && controller.filterSummary.length > 0
+            Layout.fillWidth: true
+            text: controller.filterSummary
+            wrapMode: Text.Wrap
             color: Theme.textSecondary
             font.family: Theme.fontFamily
             font.pixelSize: Theme.fontCaption

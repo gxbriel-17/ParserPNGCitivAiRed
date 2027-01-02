@@ -85,6 +85,22 @@ class GalleryPaginationTests(unittest.TestCase):
 
 
 class ModelGalleryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_tag_search_keeps_partial_results_and_marks_pagination_failure(self):
+        engine = CivitaiDownloader.__new__(CivitaiDownloader)
+        engine.logger = logging.getLogger(__name__)
+        engine._get_client = AsyncMock(return_value=object())
+        engine._search_models_by_tag_page = AsyncMock(side_effect=[
+            {"items": [{"id": 1, "name": "Model", "tags": ["test"],
+                        "modelVersions": [{"id": 2}]}],
+             "metadata": {"nextPage": "next"}},
+            ValueError("bad page"),
+        ])
+        engine._validate_next_page = lambda url: url
+        with patch("civit_image_downloader.asyncio.sleep", new_callable=AsyncMock):
+            found = await engine._search_models_by_tag("test")
+        self.assertEqual(found[0][:3], (1, "Model", 2))
+        self.assertEqual(engine._incomplete_tag_searches["test"], "processing_error_page_2")
+
     async def test_model_uses_one_gallery_across_versions(self):
         engine = CivitaiDownloader.__new__(CivitaiDownloader)
         engine.base_url = "https://civitai.com/api/v1/images"

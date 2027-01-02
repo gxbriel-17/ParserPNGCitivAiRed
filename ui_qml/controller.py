@@ -188,6 +188,8 @@ class AppController(QObject):
         self._primary_count = 0
         self._page_count = 0
         self._primary_limit = 0
+        self._filter_stats = {"blacklist": {}, "gender": {}, "unknown": 0, "mixed": 0, "empty": 0, "other": 0}
+        self._filter_summary_received = False
         self._eta_text = ""
         self._run_started_at = 0.0
         self._finished_at = 0.0
@@ -664,6 +666,35 @@ class AppController(QObject):
     def skippedCount(self) -> int:
         return self._skipped_count
 
+    @Property(str, notify=runStateChanged)
+    def filterSummary(self) -> str:
+        stats = self._filter_stats
+        parts = []
+        for key, label in (("blacklist", "Промпты"), ("gender", "Пол")):
+            for name, count in stats[key].items():
+                parts.append(f"{label} · {name}: {count}")
+        for key, label in (("unknown", "Пол неизвестен"), ("mixed", "Смешанные маркеры"),
+                           ("empty", "Пустой промпт"), ("other", "Другие фильтры")):
+            if stats[key]:
+                parts.append(f"{label}: {stats[key]}")
+        return "  ·  ".join(parts) if parts else ""
+
+    def _merge_filter_summary(self, raw) -> None:
+        if self._filter_summary_received or not isinstance(raw, dict):
+            return
+        self._filter_summary_received = True
+        for key in ("blacklist", "gender"):
+            values = raw.get(key)
+            if isinstance(values, dict):
+                for name, count in values.items():
+                    if isinstance(name, str) and type(count) is int and count > 0:
+                        label = name[:80]
+                        self._filter_stats[key][label] = self._filter_stats[key].get(label, 0) + count
+        for key in ("unknown", "mixed", "empty", "other"):
+            count = raw.get(key)
+            if type(count) is int and count > 0:
+                self._filter_stats[key] += count
+
     @Property(int, notify=runStateChanged)
     def errorCount(self) -> int:
         return self._error_count
@@ -1045,6 +1076,7 @@ class AppController(QObject):
 
     # ---- QProcess runner ----
     def _start_qprocess(self, program: str, args: list[str], *, env_extra: dict[str, str] | None = None) -> None:
+        self._filter_summary_received = False
         proc = QProcess(self)
         proc.setWorkingDirectory(str(REPO_DIR))
         proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
@@ -1239,6 +1271,8 @@ class AppController(QObject):
             self._process.kill()
 
     def _reset_run_metrics(self, op: str, status: str, determinate: bool, max_val: float) -> None:
+        self._filter_stats = {"blacklist": {}, "gender": {}, "unknown": 0, "mixed": 0, "empty": 0, "other": 0}
+        self._filter_summary_received = False
         self._running = True
         self._cancel_requested = False
         self._current_operation = op
@@ -1337,6 +1371,7 @@ class AppController(QObject):
                     # version's result entry. Only download-count counts new files.
                     if etype == "scan-summary":
                         self._downloaded_count = int(event.get("downloaded", self._downloaded_count))
+                        self._merge_filter_summary(event.get("filter_statistics"))
                     self._skipped_count = max(self._skipped_count, int(event.get("skipped", self._skipped_count)))
                     self._api_items_count = int(event.get("api_items", self._api_items_count))
                     self._page_count = int(event.get("page", self._page_count))

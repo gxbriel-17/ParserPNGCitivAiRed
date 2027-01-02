@@ -12,6 +12,7 @@ parser.add_argument("--width", type=int, default=1440)
 parser.add_argument("--height", type=int, default=900)
 parser.add_argument("--dark", action="store_true")
 parser.add_argument("--open-filters", action="store_true")
+parser.add_argument("--open-log", action="store_true")
 parser.add_argument("--hover", nargs=2, type=int, metavar=("X", "Y"), help="Move the pointer to a window coordinate before capture")
 parser.add_argument("--demo-progress", action="store_true", help="Show simulated carousel progress without downloading")
 args = parser.parse_args()
@@ -28,6 +29,7 @@ with tempfile.TemporaryDirectory(prefix="qml-preview-") as temp:
     app = QApplication([])
     controller = AppController(settings_path=Path(temp) / "settings.json")
     controller.darkMode = args.dark
+    controller.outputDir = "C:/Gallery"
     controller.gender = "Только девушки"
     controller.orientation = "Портрет"
     engine, _ = create_engine(controller)
@@ -37,6 +39,10 @@ with tempfile.TemporaryDirectory(prefix="qml-preview-") as temp:
     window.setWidth(args.width)
     window.setHeight(args.height)
     window.setProperty("currentPage", args.page)
+    if args.open_log:
+        window.setProperty("logExpanded", True)
+        controller._handle_line("INFO · Проверка выбранной галереи")
+        controller._handle_line("INFO · Получена страница метаданных")
     if args.demo_progress:
         controller._reset_run_metrics("Загрузка галереи", "Проверка выбранных публикаций", True, 500)
         controller._handle_line('GUI_EVENT {"type":"page-progress","page":4,"downloaded":172,"skipped":31,"api_items":203}')

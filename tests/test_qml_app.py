@@ -196,3 +196,17 @@ def test_status_panel_tracks_real_engine_events(tmp_path: Path, qapp):
     assert (ctrl.stageDone, ctrl.stageTotal) == (7, 20)
     ctrl._handle_line('GUI_EVENT {"type":"repair-folder","done":3,"total":5}')
     assert (ctrl.stageDone, ctrl.stageTotal) == (2, 5)
+
+
+def test_filter_summary_is_visible_and_aggregates_batch_results(tmp_path: Path, qapp):
+    ctrl = AppController(settings_path=tmp_path / "settings.json")
+    ctrl._reset_run_metrics("Пакетная загрузка", "", True, 2)
+    event = 'GUI_EVENT {"type":"scan-summary","filter_statistics":{"blacklist":{"Драконы":2},"gender":{"unknown":1},"empty":1}}'
+    ctrl._handle_line(event)
+    ctrl._handle_line(event)
+    assert "Драконы: 2" in ctrl.filterSummary
+    ctrl._filter_summary_received = False
+    ctrl._handle_line(event)
+    assert "Драконы: 4" in ctrl.filterSummary
+    ctrl._reset_run_metrics("Загрузка галереи", "", True, 1)
+    assert ctrl.filterSummary == ""
