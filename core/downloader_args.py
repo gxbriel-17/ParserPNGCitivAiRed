@@ -6,7 +6,15 @@ from core.contracts import JobSpec
 
 def build_downloader_args(job: JobSpec, *, folder_name: str, redownload: bool | None = None) -> list[str]:
     """Build deterministic engine arguments without placing secrets on the command line."""
-    if job.version_id:
+    if job.target_type == "image_tags":
+        args = [
+            "--mode", "5",
+            "--tag_search_ids", ",".join(job.search_tags),
+            "--tag_match", job.tag_match,
+        ]
+        if not job.complete_tag_carousels:
+            args.append("--no_tag_carousels")
+    elif job.version_id:
         args = ["--mode", "4", "--model_version_id", job.version_id]
     else:
         args = ["--mode", "2", "--model_id", job.model_id]
@@ -20,8 +28,9 @@ def build_downloader_args(job: JobSpec, *, folder_name: str, redownload: bool | 
         "--gallery_sort", job.sort, "--gallery_period", job.period,
         "--browsing_levels", ",".join(str(level) for level in job.filter_policy.browsing_levels),
         "--folder_name", folder_name,
-        "--source_model_id", job.model_id, "--source_url", job.source_url,
     ]
+    if job.target_type != "image_tags":
+        args += ["--source_model_id", job.model_id, "--source_url", job.source_url]
     if job.image_limit:
         args += ["--max_new_images", str(job.image_limit)]
     if job.base_models:

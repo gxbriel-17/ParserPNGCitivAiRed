@@ -27,6 +27,7 @@ from core.downloader_args import build_downloader_args
 from core.http_security import CivitaiApiRedirectHandler
 from core.gui_shortcuts import install_shortcuts
 from core.settings_store import load_settings, save_settings
+from core.tag_search import TagSearchScope, parse_numeric_tag_ids, parse_tag_tokens
 
 
 APP_DIR = Path(__file__).resolve().parent
@@ -307,7 +308,10 @@ class CivitaiGui:
         src.columnconfigure(1, weight=1)
         self.url_entry = ttk.Entry(src, textvariable=self.url_var)
         field(src, 0, "Ссылка на модель", self.url_entry)
-        ttk.Button(src, text="Вставить", command=self._paste_url).grid(row=0, column=2, sticky="ew", padx=(8, 0), pady=4)
+        url_btns = ttk.Frame(src, style="Card.TFrame")
+        url_btns.grid(row=0, column=2, sticky="ew", padx=(8, 0), pady=4)
+        ttk.Button(url_btns, text="Вставить", command=self._paste_url).pack(side="left")
+        ttk.Button(url_btns, text="По тегам…", command=self._open_global_tag_search).pack(side="left", padx=(4, 0))
         field(src, 1, "Папка сохранения", ttk.Entry(src, textvariable=self.output_var))
         ttk.Button(src, text="Обзор…", command=self._choose_folder).grid(row=1, column=2, sticky="ew", padx=(8, 0), pady=4)
         self.api_key_entry = ttk.Entry(src, textvariable=self.api_key_var, show="•")
@@ -822,6 +826,110 @@ class CivitaiGui:
                             ("done", 1 if failures else 0, None, f"Пакет завершён. Ошибок моделей: {failures}."))
         except Exception as error:
             self.events.put(("error", f"Пакетная загрузка: {error}"))
+
+    def _open_global_tag_search(self) -> None:
+        if self.running:
+            return
+        win = tk.Toplevel(self.root)
+        win.title("Глобальное скачивание по тегам (Civitai Images API)")
+        win.transient(self.root)
+        win.grab_set()
+        frame = ttk.Frame(win, padding=12)
+        frame.pack(fill="both", expand=True)
+        frame.columnconfigure(1, weight=1)
+
+        tags_var = tk.StringVar(value=self.settings.get("tag_search_input", ""))
+        match_var = tk.StringVar(value=self.settings.get("tag_match", "AND"))
+        carousel_var = tk.BooleanVar(value=bool(self.settings.get("tag_complete_carousels", True)))
+
+        ttk.Label(frame, text="Числовые ID тегов\n(напр. 4, 5133 или anime:4):").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=4)
+        ttk.Entry(frame, textvariable=tags_var, width=42).grid(row=0, column=1, sticky="ew", pady=4)
+
+        ttk.Label(frame, text="Режим совпадения:").grid(row=1, column=0, sticky="w", pady=4)
+        mode_row = ttk.Frame(frame)
+        mode_row.grid(row=1, column=1, sticky="w", pady=4)
+        ttk.Radiobutton(mode_row, text="AND (все теги)", variable=match_var, value="AND").pack(side="left", padx=(0, 12))
+        ttk.Radiobutton(mode_row, text="OR (любой тег)", variable=match_var, value="OR").pack(side="left")
+
+        ttk.Checkbutton(
+            frame,
+            text="Докачивать все подходящие кадры найденных постов, даже если у них нет выбранных тегов",
+            variable=carousel_var,
+        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=6)
+
+        ttk.Label(
+            frame,
+            text="Примечание: публичный API /api/v1/tags не отдаёт числовые ID, поэтому указывайте ID тегов. "
+                 "Результаты сохраняются в Tag_Search/ с учётом текущих фильтров, сортировки и лимита.",
+            wraplength=540,
+        ).grid(row=3, column=0, columnspan=2, sticky="w", pady=4)
+
+        def start_tag_search() -> None:
+            tokens = parse_tag_tokens(tags_var.get())
+            numeric_ids, unresolved = parse_numeric_tag_ids(tokens)
+            if unresolved:
+                messagebox.showwarning(
+                    "Неразрешённые теги",
+                    f"Невозможно определить числовые ID для текстовых тегов: {', '.join(unresolved)}.\n"
+                    "Укажите числовые ID (например, 4, 5133).",
+                    parent=win,
+                )
+                return
+            try:
+                scope = TagSearchScope(tag_ids=tuple(numeric_ids), match_mode=match_var.get())
+                base_job = self._build_job(repair=True)
+                tag_job = replace(
+                    base_job,
+                    model_id="",
+                    version_id=None,
+                    source_url="",
+                    target_type="image_tags",
+                    search_tags=scope.tag_ids,
+                    tag_match=scope.match_mode,
+                    complete_tag_carousels=bool(carousel_var.get()),
+                    image_limit=int(self.limit_var.get() or 0),
+                )
+            except (ValueError, OSError) as err:
+                messagebox.showerror("Поиск по тегам", str(err), parent=win)
+                return
+
+            self.settings.update(
+                tag_search_input=tags_var.get().strip(),
+                tag_match=scope.match_mode,
+                tag_complete_carousels=bool(carousel_var.get()),
+            )
+            self._save_settings()
+            api_key = self.api_key_var.get().strip()
+            self.running = True
+            self.cancel_requested = False
+            self.start_button.configure(state="disabled")
+            self.repair_button.configure(state="disabled")
+            self.stop_button.configure(state="normal")
+            self.progress_bar.configure(mode="indeterminate")
+            self.progress_bar.start(12)
+            self.status_var.set(f"Глобальный поиск по тегам ({scope.match_mode}): {', '.join(scope.tag_ids)}…")
+            win.destroy()
+            target_dir = scope.output_dir(Path(tag_job.output_dir))
+            args = build_downloader_args(tag_job, folder_name=scope.folder_name)
+            if tag_job.filter_policy.skip_prompt_blacklist:
+                cat_path, flat_path = self._blocklist_paths()
+                BlocklistConfig.load(cat_path, fallback_flat_path=flat_path).sync_flat_blocklist(flat_path)
+                args += ["--prompt_blocklist_file", str(flat_path)]
+            self.target_key = f"image_tags:{scope.match_mode}:{','.join(scope.tag_ids)}"
+            threading.Thread(target=self._run_download, args=(tag_job, target_dir, args, api_key), daemon=True).start()
+
+        ttk.Button(frame, text="Запустить поиск по тегам", command=start_tag_search, style="Primary.TButton").grid(
+            row=4, column=1, sticky="e", pady=(8, 0)
+        )
+        install_shortcuts(win, {}, close=win.destroy)
+
+    def _run_download(self, job, target_dir, args, api_key):
+        env = os.environ.copy()
+        env.pop("CIVITAI_API_KEY", None)
+        env.update(PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
+        if api_key:
+            env["CIVITAI_API_KEY"] = api_key
+        self._launch_child(args, env, str(target_dir), job.source_url or "Tag_Search")
 
     def _build_job(self, repair: bool = False) -> JobSpec:
         try:

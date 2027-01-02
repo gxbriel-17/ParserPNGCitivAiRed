@@ -20,6 +20,8 @@ ALLOWED_QUALITIES = frozenset({"original", "sd"})
 ALLOWED_SORTS = frozenset({"Most Reactions", "Most Comments", "Most Collected", "Newest", "Oldest", "Random"})
 ALLOWED_PERIODS = frozenset({"AllTime", "Year", "Month", "Week", "Day"})
 ALLOWED_VERSION_DISTRIBUTIONS = frozenset({"combined", "balanced"})
+ALLOWED_TARGET_TYPES = frozenset({"model", "model_version", "image_tags"})
+ALLOWED_TAG_MATCH_MODES = frozenset({"AND", "OR"})
 
 
 def _normalize_terms(values: Tuple[str, ...]) -> Tuple[str, ...]:
@@ -92,10 +94,14 @@ class JobSpec:
 
     source: str
     output_dir: str
-    model_id: str
+    model_id: str = ""
     source_url: str = ""
     target_dir: str | None = None
     version_id: str | None = None
+    target_type: str = "model"
+    search_tags: Tuple[str, ...] = ()
+    tag_match: str = "AND"
+    complete_tag_carousels: bool = True
     username: str | None = None
     tag_ids: Tuple[str, ...] = ()
     base_models: Tuple[str, ...] = ()
@@ -118,23 +124,42 @@ class JobSpec:
         if source != "civitai":
             raise ValueError(f"unsupported source: {self.source!r}")
         object.__setattr__(self, "source", source)
+        target_type = str(self.target_type).strip()
+        if target_type not in ALLOWED_TARGET_TYPES:
+            raise ValueError(f"unsupported target_type: {self.target_type!r}")
+        object.__setattr__(self, "target_type", target_type)
+        tag_match = str(self.tag_match).strip().upper()
+        if tag_match not in ALLOWED_TAG_MATCH_MODES:
+            raise ValueError(f"unsupported tag_match: {self.tag_match!r}")
+        object.__setattr__(self, "tag_match", tag_match)
+        normalized_search_tags = tuple(str(t).strip() for t in self.search_tags if str(t).strip())
+        object.__setattr__(self, "search_tags", normalized_search_tags)
         model_id = str(self.model_id).strip()
-        if not model_id.isdigit():
-            raise ValueError("model_id must be numeric")
-        object.__setattr__(self, "model_id", model_id)
         version_id = str(self.version_id).strip() if self.version_id is not None else None
-        if version_id is not None and not version_id.isdigit():
-            raise ValueError("version_id must be numeric")
-        object.__setattr__(self, "version_id", version_id)
-        source_url = self.source_url.strip()
-        if not source_url:
-            source_url = f"https://civitai.com/models/{model_id}"
-            if version_id:
-                source_url += f"?modelVersionId={version_id}"
-        parsed_model_id, parsed_version_id, canonical_url = parse_civitai_model_url(source_url)
-        if (parsed_model_id, parsed_version_id) != (model_id, version_id):
-            raise ValueError("source_url model/version does not match the job IDs")
-        object.__setattr__(self, "source_url", canonical_url)
+        if target_type == "image_tags":
+            if model_id or version_id is not None:
+                raise ValueError("image_tags target must not set model_id or version_id")
+            if not normalized_search_tags or not all(t.isdigit() for t in normalized_search_tags):
+                raise ValueError("search_tags must contain numeric tag IDs for image_tags target")
+            object.__setattr__(self, "model_id", "")
+            object.__setattr__(self, "version_id", None)
+            object.__setattr__(self, "source_url", self.source_url.strip())
+        else:
+            if not model_id.isdigit():
+                raise ValueError("model_id must be numeric")
+            object.__setattr__(self, "model_id", model_id)
+            if version_id is not None and not version_id.isdigit():
+                raise ValueError("version_id must be numeric")
+            object.__setattr__(self, "version_id", version_id)
+            source_url = self.source_url.strip()
+            if not source_url:
+                source_url = f"https://civitai.com/models/{model_id}"
+                if version_id:
+                    source_url += f"?modelVersionId={version_id}"
+            parsed_model_id, parsed_version_id, canonical_url = parse_civitai_model_url(source_url)
+            if (parsed_model_id, parsed_version_id) != (model_id, version_id):
+                raise ValueError("source_url model/version does not match the job IDs")
+            object.__setattr__(self, "source_url", canonical_url)
         if isinstance(self.image_limit, bool) or not isinstance(self.image_limit, int) or self.image_limit < 0:
             raise ValueError("image_limit must be >= 0")
         if isinstance(self.workers, bool) or not isinstance(self.workers, int) or not 1 <= self.workers <= 16:

@@ -31,6 +31,7 @@ from core.api_rate_limiter import ApiRateLimiter, ApiRateLimitPaused
 from core.author_blocklist import AuthorBlocklist, parse_author_entries
 from core.gallery_recovery import GalleryRecoveryStore
 from core.model_info import write_model_info
+from core.tag_search import TagSearchScope, write_tag_search_info
 
 # Color Code
 RED = "\033[91m"
@@ -270,8 +271,11 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--quality", type=int, choices=[1, 2], help="Image quality: 1=SD, 2=HD.")
     parser.add_argument("--redownload", type=int, choices=[1, 2], default=2, help="Allow re-downloading tracked images: 1=Yes, 2=No.")
     parser.add_argument("--restart_scan", action="store_true", help="Scan from the first gallery page while keeping downloaded files.")
-    parser.add_argument("--mode", type=int, choices=[1, 2, 3, 4], help="Download mode (required if not interactive).")
+    parser.add_argument("--mode", type=int, choices=[1, 2, 3, 4, 5], help="Download mode (required if not interactive).")
     parser.add_argument("--tags", help="Tag(s) for Mode 3 (comma-separated).")
+    parser.add_argument("--tag_search_ids", help="Comma-separated numeric image tag IDs for Mode 5 global image tag search.")
+    parser.add_argument("--tag_match", choices=["AND", "OR"], default="AND", help="Tag matching logic for Mode 5 (AND/OR).")
+    parser.add_argument("--no_tag_carousels", action="store_true", help="Disable carousel completion in Mode 5 global tag search.")
     parser.add_argument("--disable_prompt_check", choices=['y', 'n'], default='n', help="Disable prompt check in Mode 1 (with filter_tags), Mode 3, and Mode 4 (y/n).")
     parser.add_argument("--username", help="Username(s) for Mode 1 (comma-separated).")
     parser.add_argument("--model_id", help="Model ID(s) for Mode 2 (comma-separated, numeric).")
@@ -619,7 +623,7 @@ class CivitaiDownloader:
         else: return self.args.redownload # Use default (2) if not interactive and not explicitly 1
 
     def _get_mode_choice(self) -> Optional[str]:
-        if self.args.mode in [1, 2, 3, 4]: return str(self.args.mode)
+        if self.args.mode in [1, 2, 3, 4, 5]: return str(self.args.mode)
         elif self._is_interactive_mode():
             while True:
                 inp = input("Choose mode (1=user, 2=model ID, 3=tag search, 4=model version ID): ").strip()
@@ -2992,6 +2996,145 @@ class CivitaiDownloader:
             self._image_api_url(**params), target_dir, None, parent_result_key, None
         )
 
+    async def _run_global_tag_search(
+        self,
+        scope: TagSearchScope,
+        target_dir: str,
+        context: str,
+        *,
+        complete_carousels: bool = True,
+    ) -> int:
+        """Download images from global Civitai Images API by numeric tag IDs with AND/OR & carousels."""
+        os.makedirs(target_dir, exist_ok=True)
+        write_tag_search_info(
+            Path(target_dir),
+            scope,
+            sort=self.args.gallery_sort,
+            period=self.args.gallery_period,
+        )
+        store = GalleryRecoveryStore(target_dir)
+        try:
+            incoming = os.path.join(target_dir, ".incoming")
+            os.makedirs(incoming, exist_ok=True)
+            await self._recover_incoming(incoming, target_dir, store, context)
+            browsing_level = self._gallery_browsing_level()
+            base_params: Dict[str, Any] = {
+                "sort": self.args.gallery_sort,
+                "period": self.args.gallery_period,
+                "type": "image",
+                "withMeta": "true",
+            }
+            if browsing_level is not None:
+                base_params["browsingLevel"] = browsing_level
+
+            streams: Dict[str, Dict[str, Any]] = {}
+            for tid in scope.tag_ids:
+                p = dict(base_params)
+                p["tags"] = tid
+                cp_key = f"tag_stream:{scope.scope_id}:{tid}"
+                raw_saved = None if getattr(self.args, "restart_scan", False) else store.state(cp_key)
+                saved = json.loads(raw_saved) if raw_saved else None
+                initial_url = (saved or {}).get("next_url") or self._image_api_url(**p)
+                streams[tid] = {
+                    "url": initial_url,
+                    "checkpoint_key": cp_key,
+                    "seen_ids": set(),
+                    "exhausted": False,
+                    "pages": 0,
+                }
+
+            all_tag_items: Dict[str, Dict[str, Any]] = {}
+            dispatched_ids: set[str] = set()
+            selected_carousel_post_ids: set[str] = set()
+            gallery_items: List[Dict[str, Any]] = []
+            mode_info: Dict[str, Any] = {
+                "gallery_items": gallery_items,
+                "selected_carousel_post_ids": selected_carousel_post_ids,
+                "_recovery_store": store,
+                "_cache_scope": context,
+            }
+            limit = self.max_new_images
+            is_and_multi = scope.match_mode == "AND" and len(scope.tag_ids) > 1
+            if is_and_multi:
+                self.logger.info(
+                    "Global tag search AND (%s): intersecting independent API streams (Civitai API filters 1 tag/request).",
+                    ", ".join(scope.tag_ids),
+                )
+
+            staging_dir = os.path.join(target_dir, ".incoming")
+            os.makedirs(staging_dir, exist_ok=True)
+            total_before = self.new_images_downloaded_count
+
+            active = True
+            while active:
+                if limit and self._quota_count() >= limit:
+                    break
+                if self.max_images and self.images_downloaded_count >= self.max_images:
+                    break
+                progressed = False
+                for tid in scope.tag_ids:
+                    if limit and self._quota_count() >= limit:
+                        active = False
+                        break
+                    st = streams[tid]
+                    if st["exhausted"] or not st["url"]:
+                        if is_and_multi:
+                            active = False
+                            break
+                        continue
+                    page = await self._fetch_api_page(st["url"])
+                    if page is None:
+                        raise RuntimeError(f"Tag search API page fetch failed for tag {tid}.")
+                    progressed = True
+                    st["pages"] += 1
+                    items = [x for x in (page.get("items") or []) if isinstance(x, dict)]
+                    next_url = (page.get("metadata") or {}).get("nextPage")
+                    if next_url and self._validate_next_page_url(next_url):
+                        st["url"] = next_url
+                    else:
+                        st["url"] = None
+                        st["exhausted"] = True
+                    store.save_state(
+                        st["checkpoint_key"],
+                        json.dumps({
+                            "next_url": st["url"],
+                            "exhausted": st["exhausted"],
+                            "pages": st["pages"],
+                        }),
+                    )
+
+                    candidates: List[Dict[str, Any]] = []
+                    for item in items:
+                        iid = str(item.get("id") or "")
+                        if not iid or item.get("type") == "video":
+                            continue
+                        st["seen_ids"].add(iid)
+                        all_tag_items.setdefault(iid, item)
+                        if iid in dispatched_ids:
+                            continue
+                        if is_and_multi:
+                            if all(iid in streams[other]["seen_ids"] for other in scope.tag_ids):
+                                dispatched_ids.add(iid)
+                                candidates.append(all_tag_items[iid])
+                        else:
+                            dispatched_ids.add(iid)
+                            candidates.append(item)
+                    if candidates:
+                        await self._process_api_items(candidates, staging_dir, mode_info, context, None)
+                if not progressed or all(st["exhausted"] for st in streams.values()):
+                    break
+                if is_and_multi and any(st["exhausted"] for st in streams.values()):
+                    break
+
+            if complete_carousels and selected_carousel_post_ids:
+                await self._complete_known_gallery_carousels(staging_dir, gallery_items, mode_info, context)
+
+            if gallery_items:
+                await self._organize_model_gallery(target_dir, gallery_items, context)
+            return self.new_images_downloaded_count - total_before
+        finally:
+            store.close()
+
     async def _run_balanced_model_download(self, model_id, target_dir, context, common_params):
         """Round-robin version cursors, redistributing unused new-image quota."""
         versions = await self._get_model_versions(model_id)
@@ -3362,7 +3505,8 @@ class CivitaiDownloader:
             'username': 'Username_Search',
             'model': 'Model_ID_Search',
             'modelVersion': 'Model_Version_ID_Search',
-            'tag': 'Model_Tag_Search'
+            'tag': 'Model_Tag_Search',
+            'image_tags': 'Tag_Search',
         }
 
         try:
@@ -3382,6 +3526,14 @@ class CivitaiDownloader:
             elif self.mode == '4':
                  id_type = 'modelVersion'
                  identifiers_raw = self._get_model_version_ids()
+            elif self.mode == '5':
+                 id_type = 'image_tags'
+                 raw_ids = getattr(self.args, "tag_search_ids", None) or ""
+                 scope = TagSearchScope(
+                     tag_ids=tuple(t.strip() for t in raw_ids.split(",") if t.strip()),
+                     match_mode=getattr(self.args, "tag_match", "AND") or "AND",
+                 )
+                 identifiers_raw = [f"{scope.match_mode}:{','.join(scope.tag_ids)}"]
             else:
                  # This case should ideally not be reached if _get_mode_choice worked
                  raise ValueError(f"Internal Error: Invalid mode '{self.mode}' reached identifier collection.")
@@ -3421,7 +3573,24 @@ class CivitaiDownloader:
             # --- 3. Process Identifiers (Dispatch based on mode) ---
             option_folder = self._create_option_folder(option_folder_map[id_type]) # Create main mode folder once
 
-            if self.mode == '3': # Tag Search Special Handling
+            if self.mode == '5':
+                for _idt, ident in identifiers_to_process:
+                    result_key = f"image_tags:{ident}"
+                    match_mode, raw_csv = ident.split(":", 1)
+                    scope = TagSearchScope(
+                        tag_ids=tuple(raw_csv.split(",")),
+                        match_mode=match_mode,
+                    )
+                    folder_sub = self._clean_path_component(self.args.folder_name) if getattr(self.args, "folder_name", None) else scope.folder_name
+                    target_dir = os.path.join(option_folder, folder_sub)
+                    complete_carousels = not getattr(self.args, "no_tag_carousels", False)
+                    self.run_results[result_key]['status'] = 'Processing'
+                    await self._run_global_tag_search(
+                        scope, target_dir, result_key, complete_carousels=complete_carousels
+                    )
+                    if self.run_results[result_key]['status'] == 'Processing':
+                        self.run_results[result_key]['status'] = 'Completed'
+            elif self.mode == '3': # Tag Search Special Handling
                  disable_prompt_check = self._get_disable_prompt_check()
                  # Use the map to get the base folder name for this mode
                  option_folder = self._create_option_folder(option_folder_map['tag'])
