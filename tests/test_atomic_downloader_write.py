@@ -57,6 +57,8 @@ class AtomicDownloaderWriteTests(unittest.IsolatedAsyncioTestCase):
     def make_downloader(self, response):
         downloader = engine.CivitaiDownloader.__new__(engine.CivitaiDownloader)
         downloader.quality = "HD"
+        from core.cdn_concurrency import CdnConcurrency
+        downloader.cdn_concurrency = CdnConcurrency(1)
         downloader.semaphore = asyncio.Semaphore(1)
         downloader.logger = logging.getLogger("atomic-downloader-test")
         downloader.max_path_length = 240

@@ -106,6 +106,7 @@ class JobSpec:
     quality: str = "original"
     image_limit: int = 5000
     workers: int = 5
+    adaptive_workers: bool = False
     redownload: bool = False
     restart_scan: bool = False
     verify_existing_posts: bool = False
@@ -138,6 +139,8 @@ class JobSpec:
         object.__setattr__(self, "source_url", canonical_url)
         if isinstance(self.image_limit, bool) or not isinstance(self.image_limit, int) or self.image_limit < 0:
             raise ValueError("image_limit must be >= 0")
+        if not isinstance(self.adaptive_workers, bool):
+            raise ValueError("adaptive_workers must be boolean")
         if isinstance(self.workers, bool) or not isinstance(self.workers, int) or not 1 <= self.workers <= 16:
             raise ValueError("workers must be between 1 and 16")
         quality = self.quality.strip().casefold()
@@ -188,6 +191,7 @@ class JobSpec:
             "quality": self.quality,
             "image_limit": self.image_limit,
             "workers": self.workers,
+            "version_distribution": self.version_distribution,
             "redownload": self.redownload,
             "restart_scan": self.restart_scan,
             "verify_existing_posts": self.verify_existing_posts,

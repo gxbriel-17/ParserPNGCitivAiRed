@@ -312,6 +312,7 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--source_url", help="Original model or version URL for source information.")
     parser.add_argument("--filter_tags", help="Filter by tag(s) in Mode 1 and Mode 4 (comma-separated). Only downloads images matching these tags.")
     parser.add_argument("--output_dir", default=DEFAULT_OUTPUT_DIR, help="Base directory for downloads.")
+    parser.add_argument("--adaptive_workers", action="store_true", help="Adapt CDN concurrency to transfer errors.")
     parser.add_argument("--semaphore_limit", type=int, default=DEFAULT_SEMAPHORE_LIMIT, help="Max concurrent downloads/API calls.")
     parser.add_argument("--no_sort", action='store_true', help="Disable sorting images into model subfolders.")
     parser.add_argument("--max_path", type=int, default=DEFAULT_MAX_PATH_LENGTH, help="Approximate max length for file paths.")
@@ -446,6 +447,8 @@ class CivitaiDownloader:
         # --- API and Resources ---
         self.base_url: str = BASE_API_URL
         self.headers: Dict[str, str] = DEFAULT_HEADERS
+        from core.cdn_concurrency import CdnConcurrency
+        self.cdn_concurrency = CdnConcurrency(self.semaphore_limit, getattr(args, "adaptive_workers", False))
         self.semaphore: Semaphore = Semaphore(self.semaphore_limit)
         # Repair is dominated by metadata pagination. Keep one shared API
         # request in flight and retain the limiter's 429 backoff/recovery.
@@ -1508,7 +1511,7 @@ class CivitaiDownloader:
         part_path = None
 
         try:
-            async with self.semaphore:
+            async with self.cdn_concurrency.slot():
                 if getattr(self, "_disk_write_error", None):
                     return False, None, self._disk_write_error
                 client = await self._get_client()
@@ -1637,6 +1640,7 @@ class CivitaiDownloader:
                             content_index.record(db, root, self.quality, image_id, digest, downloaded_size, final_image_path)
                         except (sqlite3.Error, ValueError, OSError) as error:
                             self.logger.warning("Content index update failed: %s", error)
+                    await self.cdn_concurrency.success()
                     self.logger.debug(f"Successfully downloaded: {final_image_path}")
                     return True, final_image_path, None
 
@@ -1651,6 +1655,7 @@ class CivitaiDownloader:
 
         except httpx.RequestError as e:
             if isinstance(e, RETRYABLE_EXCEPTIONS):
+                await self.cdn_concurrency.failure()
                 raise
             reason = f"Network error: {e.__class__.__name__}"
             self.logger.error(f"Network error DL {target_url} (final): {e}")
@@ -1658,6 +1663,8 @@ class CivitaiDownloader:
 
         except httpx.HTTPStatusError as e:
             if is_retryable_http_status(e):
+                from core.api_rate_limiter import response_retry_seconds
+                await self.cdn_concurrency.failure(response_retry_seconds(e.response))
                 raise
             reason = f"HTTP Error {e.response.status_code}"
             self.logger.error(f"HTTP error DL {target_url} (final): {e}")

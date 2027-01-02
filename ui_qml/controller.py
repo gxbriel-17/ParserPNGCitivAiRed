@@ -134,6 +134,7 @@ class AppController(QObject):
         self._api_key = ""
         self._quality = str(self._settings.get("quality", "Оригинал (HD)"))
         self._workers = int(self._settings.get("workers", 5))
+        self._adaptive_workers = bool(self._settings.get("adaptive_workers", False))
         self._image_limit = str(self._settings.get("image_limit", "0"))
         self._sort = str(self._settings.get("sort", "Most Reactions"))
         self._period = str(self._settings.get("period", "AllTime"))
@@ -405,6 +406,16 @@ class AppController(QObject):
     def quality(self, val: str) -> None:
         if self._quality != val:
             self._quality = val
+            self.settingsChanged.emit()
+
+    @Property(bool, notify=settingsChanged)
+    def adaptiveWorkers(self):
+        return self._adaptive_workers
+
+    @adaptiveWorkers.setter
+    def adaptiveWorkers(self, value):
+        if self._adaptive_workers != bool(value):
+            self._adaptive_workers = bool(value)
             self.settingsChanged.emit()
 
     @Property(int, notify=settingsChanged)
@@ -1053,6 +1064,7 @@ class AppController(QObject):
             "batch_source": self._batch_source_dir,
             "quality": self._quality,
             "workers": self._workers,
+            "adaptive_workers": self._adaptive_workers,
             "image_limit": numeric(self._image_limit, "image_limit", 100000),
             "sort": self._sort,
             "period": self._period,
@@ -1226,6 +1238,7 @@ class AppController(QObject):
             quality=QUALITY_UI_TO_CORE.get(self._quality, "original"),
             image_limit=limit,
             workers=self._workers,
+            adaptive_workers=self._adaptive_workers,
             redownload=self._redownload,
             restart_scan=self._restart_scan,
             verify_existing_posts=self._verify_existing_posts,

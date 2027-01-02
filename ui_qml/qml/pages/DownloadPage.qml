@@ -290,6 +290,12 @@ ColumnLayout {
                     }
                 }
 
+                AppCheckBox {
+                    text: "Адаптивные потоки CDN"
+                    checked: controller.adaptiveWorkers
+                    onToggled: controller.adaptiveWorkers = checked
+                    tooltipText: "Указанное число потоков становится верхним пределом."
+                }
                 ColumnLayout {
                     Layout.fillWidth: true
                     spacing: Theme.sp4

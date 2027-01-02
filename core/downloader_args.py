@@ -24,6 +24,8 @@ def build_downloader_args(job: JobSpec, *, folder_name: str, redownload: bool | 
         "--folder_name", folder_name,
         "--source_model_id", job.model_id, "--source_url", job.source_url,
     ]
+    if job.adaptive_workers:
+        args.append("--adaptive_workers")
     if job.image_limit:
         args += ["--max_new_images", str(job.image_limit)]
     if job.base_models:
