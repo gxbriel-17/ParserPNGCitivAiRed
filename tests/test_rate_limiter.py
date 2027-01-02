@@ -844,3 +844,27 @@ class GlobalTagIntegrationTests(unittest.TestCase):
                 dl.db_conn.close()
         with tempfile.TemporaryDirectory() as directory:
             asyncio.run(run(directory))
+
+class FilterPreviewTests(unittest.TestCase):
+    def test_preview_uses_real_filter_without_downloads(self):
+        async def run(directory):
+            dl = make_downloader(directory, mode=2, gender_filter="female_only", strict_gender=True)
+            dl.run_results["model:99"] = {"status": "Pending"}
+            dl._fetch_api_page = AsyncMock(return_value={"items": [
+                {"id": 1, "meta": {"prompt": "1girl"}, "browsingLevel": 1},
+                {"id": 2, "meta": {"prompt": "1boy"}, "browsingLevel": 1},
+                {"id": 3, "meta": {}, "browsingLevel": 1},
+            ], "metadata": {}})
+            try:
+                with patch.object(engine, "_emit_gui_event") as emit:
+                    dl.args.gui_progress = True
+                    await dl._preview_gallery_filters(dl._image_api_url(modelId=99), "model:99")
+                    event = emit.call_args.kwargs
+                    self.assertEqual(event["passed"], 1)
+                    self.assertEqual(event["unknown"], 1)
+                    self.assertEqual(event["rejected"]["Gender prompt filter"], 2)
+                self.assertEqual(dl.new_images_downloaded_count, 0)
+            finally:
+                dl.db_conn.close()
+        with tempfile.TemporaryDirectory() as directory:
+            asyncio.run(run(directory))

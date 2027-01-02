@@ -84,6 +84,12 @@ ColumnLayout {
             }
             Item { Layout.fillWidth: true }
             AppButton {
+                text: "Проверить фильтры"
+                tooltipText: "Проверить до 50 изображений без скачивания."
+                enabled: !controller.running && controller.urlValid
+                onClicked: controller.previewFilters()
+            }
+            AppButton {
                 text: "Обновить коллекцию"
                 tooltipText: "Повторно проверить модель и скачать только отсутствующие изображения."
                 enabled: !controller.running && controller.urlValid

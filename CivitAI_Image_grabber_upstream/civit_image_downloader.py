@@ -279,6 +279,7 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--redownload", type=int, choices=[1, 2], default=2, help="Allow re-downloading tracked images: 1=Yes, 2=No.")
     parser.add_argument("--restart_scan", action="store_true", help="Scan from the first gallery page while keeping downloaded files.")
     parser.add_argument("--mode", type=int, choices=[1, 2, 3, 4, 5], help="Download mode (required if not interactive).")
+    parser.add_argument("--preview_filters", action="store_true", help="Evaluate a sample without downloading images.")
     parser.add_argument("--global_tag_ids", help="Numeric image-feed tag IDs, comma separated.")
     parser.add_argument("--global_tag_mode", choices=["and", "or"], default="and")
     parser.add_argument("--tags", help="Tag(s) for Mode 3 (comma-separated).")
@@ -3015,6 +3016,8 @@ class CivitaiDownloader:
         self, url: str, target_dir: str, mode_specific_info: Optional[Dict[str, Any]],
         parent_result_key: str, model_version_id: Optional[int],
     ) -> int:
+        if getattr(self.args, "preview_filters", False):
+            return await self._preview_gallery_filters(url, parent_result_key)
         os.makedirs(target_dir, exist_ok=True)
         if model_version_id is not None and not (mode_specific_info or {}).get("_balanced"):
             self._write_model_info_txt(target_dir, model_version_id=model_version_id)
@@ -3151,6 +3154,8 @@ class CivitaiDownloader:
             if not all(tag.isdigit() for tag in tag_ids):
                 raise ValueError("Gallery tag filters must be numeric Civitai tag IDs.")
             params["tags"] = ",".join(tag_ids)
+        if getattr(self.args, "preview_filters", False):
+            return await self._preview_gallery_filters(self._image_api_url(**params), parent_result_key)
         audit_count = await self._verify_local_gallery_posts(target_dir, parent_result_key)
         if getattr(self.args, "complete_existing_only", False):
             return audit_count
@@ -3181,6 +3186,42 @@ class CivitaiDownloader:
             self._image_api_url(**params), target_dir,
             {"_scope_model": str(model_id), "_scope_versions": [v[0] for v in versions]}, parent_result_key, None
         )
+
+    async def _preview_gallery_filters(self, url, context, sample_size=50):
+        from collections import Counter
+        counts = Counter()
+        examined = passed = unknown = 0
+        seen = set()
+        while url and examined < sample_size and len(seen) < 10:
+            if url in seen:
+                raise RuntimeError("Preview cursor loop")
+            seen.add(url)
+            page = await self._fetch_api_page(url)
+            if page is None:
+                raise RuntimeError("Could not fetch preview sample")
+            for item in page.get("items", []):
+                if examined >= sample_size:
+                    break
+                if item.get("type") == "video":
+                    continue
+                examined += 1
+                meta = extract_image_meta(item)
+                if not meta or not str(meta.get("prompt") or "").strip():
+                    unknown += 1
+                reason = self._filter_rejection_reason(item)
+                if reason:
+                    counts[reason] += 1
+                else:
+                    passed += 1
+            url = self._next_gallery_page(url, page.get("metadata", {}))
+        result = {"examined": examined, "passed": passed, "unknown": unknown, "rejected": dict(counts)}
+        self.logger.info("Filter preview: %s", json.dumps(result, ensure_ascii=False))
+        if getattr(self.args, "gui_progress", False):
+            _emit_gui_event("filter-preview", **result)
+        entry = self._get_result_entry(context)
+        if entry is not None:
+            entry.update(status="Completed", api_items=examined)
+        return examined
 
     async def _run_global_tag_download(self, target_dir, context):
         from core.tag_search import tag_queries
@@ -3869,13 +3910,16 @@ class CivitaiDownloader:
                              tag_to_check = "_".join(filter_tags)
                              mode_info = {'tag_to_check': tag_to_check, 'disable_prompt_check': disable_prompt_check, 'current_tag': None}
                      if target_dir and idt == 'model':
-                         os.makedirs(target_dir, exist_ok=True)
-                         await self._save_source_info(target_dir, ident, idt)
+                         if not getattr(self.args, "preview_filters", False):
+                             os.makedirs(target_dir, exist_ok=True)
+                             await self._save_source_info(target_dir, ident, idt)
                          tasks.append(self._run_model_id_download(ident, target_dir, result_key))
                      elif target_dir and url:
-                         os.makedirs(target_dir, exist_ok=True)
+                         if not getattr(self.args, "preview_filters", False):
+                             os.makedirs(target_dir, exist_ok=True)
                          if idt == 'modelVersion':
-                             await self._save_source_info(target_dir, ident, idt)
+                             if not getattr(self.args, "preview_filters", False):
+                                 await self._save_source_info(target_dir, ident, idt)
                              tasks.append(self._run_model_version_gallery_download(url, target_dir, mode_info, result_key, int(ident)))
                          else:
                              tasks.append(self._run_paginated_download(url, target_dir, mode_info, parent_result_key=result_key))

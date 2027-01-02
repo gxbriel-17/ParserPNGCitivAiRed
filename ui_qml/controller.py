@@ -1299,6 +1299,29 @@ class AppController(QObject):
         self._start_qprocess(sys.executable, ["-u", str(DOWNLOADER), *args])
 
     @Slot()
+    def previewFilters(self):
+        if self._running:
+            return
+        try:
+            job = self._build_job()
+            args = build_downloader_args(job, folder_name=self._folder_name_for_job(job))
+            # Preview the whole model regardless of the selected version strategy.
+            args = [arg for arg in args if arg not in ("--balanced_versions", "--newest_versions")]
+            args.append("--preview_filters")
+            if job.filter_policy.skip_prompt_blacklist:
+                flat_path = self._settings_path.parent / "prompt_blocklist_active.json"
+                self.promptModel._persist()
+                args += ["--prompt_blocklist_file", str(flat_path)]
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+            self.toastRequested.emit(str(exc), "error")
+            return
+        self._pending_zip_args = None
+        self._current_run_meta = {}
+        self._reset_run_metrics("Проверка фильтров", "Получение выборки без скачивания", False, 100.0)
+        self._run_mode = "preview"
+        self._start_qprocess(sys.executable, ["-u", str(DOWNLOADER), *args])
+
+    @Slot()
     def startCollectionUpdate(self):
         self._start_download(updating=True)
 
@@ -1602,6 +1625,14 @@ class AppController(QObject):
                 event = None
         if event:
             etype = event.get("type")
+            if etype == "filter-preview":
+                reasons = ", ".join(f"{key}: {value}" for key, value in event.get("rejected", {}).items()) or "нет"
+                self._status_text = (f"Выборка {event.get('examined', 0)} · прошло {event.get('passed', 0)} · "
+                                     f"без промпта {event.get('unknown', 0)}")
+                self.logModel.append(self._status_text + " · Отсеяно: " + reasons)
+                self.toastRequested.emit(self._status_text + " · " + reasons, "info")
+                self.runStateChanged.emit()
+                return
             if etype in ("download-count", "primary-count", "page-progress", "stage-progress", "repair-folder", "repair-prepare", "repair-index", "scan-summary", "version-progress"):
                 if etype == "download-count":
                     self._downloaded_count = int(event.get("count", self._downloaded_count))
