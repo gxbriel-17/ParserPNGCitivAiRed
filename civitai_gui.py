@@ -26,6 +26,7 @@ from core.contracts import FilterPolicy, JobSpec
 from core.downloader_args import build_downloader_args
 from core.http_security import CivitaiApiRedirectHandler
 from core.gui_shortcuts import install_shortcuts
+from core.presets import PresetStore
 from core.settings_store import load_settings, save_settings
 
 
@@ -459,6 +460,7 @@ class CivitaiGui:
         self.repair_button.pack(side="left", padx=(0, 8))
         self.batch_button = ttk.Button(actions, text="Пакетная загрузка…", command=self._open_batch)
         self.batch_button.pack(side="left", padx=(0, 8))
+        ttk.Button(actions, text="Пресеты…", command=self._open_presets).pack(side="left", padx=(0, 8))
         ttk.Button(actions, text="Открыть папку", command=self._open_output).pack(side="right")
         ttk.Button(actions, text="Клавиши · F1", command=self._shortcut_help).pack(side="right", padx=(0, 8))
         progress = ttk.Frame(footer)
@@ -822,6 +824,117 @@ class CivitaiGui:
                             ("done", 1 if failures else 0, None, f"Пакет завершён. Ошибок моделей: {failures}."))
         except Exception as error:
             self.events.put(("error", f"Пакетная загрузка: {error}"))
+
+    def _open_presets(self) -> None:
+        presets_path = APP_DIR / "civitai_presets.json"
+        store = PresetStore(presets_path)
+        win = tk.Toplevel(self.root)
+        win.title("Пресеты настроек скачивания")
+        win.transient(self.root)
+        win.grab_set()
+        frame = ttk.Frame(win, padding=12)
+        frame.pack(fill="both", expand=True)
+
+        listbox = tk.Listbox(frame, width=36, height=10)
+        listbox.pack(fill="both", expand=True, pady=(0, 8))
+
+        def refresh() -> None:
+            listbox.delete(0, "end")
+            for name in store.list_names():
+                listbox.insert("end", name)
+
+        def selected_name() -> str | None:
+            sel = listbox.curselection()
+            return listbox.get(sel[0]) if sel else None
+
+        def current_snapshot() -> dict:
+            self._save_settings()
+            return dict(self.settings)
+
+        def apply_selected() -> None:
+            name = selected_name()
+            if not name:
+                return
+            cfg = store.get(name)
+            if not cfg:
+                return
+            if "quality" in cfg: self.quality_var.set(cfg["quality"])
+            if "workers" in cfg: self.workers_var.set(int(cfg["workers"]))
+            if "image_limit" in cfg: self.limit_var.set(str(cfg["image_limit"]))
+            if "sort" in cfg: self.sort_var.set(cfg["sort"])
+            if "period" in cfg: self.period_var.set(cfg["period"])
+            if "orientation" in cfg: self.orientation_var.set(cfg["orientation"])
+            if "gender" in cfg: self.gender_var.set(cfg["gender"])
+            if "min_width" in cfg: self.min_width_var.set(str(cfg["min_width"]))
+            if "min_height" in cfg: self.min_height_var.set(str(cfg["min_height"]))
+            if "min_reactions" in cfg: self.min_reactions_var.set(str(cfg["min_reactions"]))
+            if "require_meta" in cfg: self.require_meta_var.set(bool(cfg["require_meta"]))
+            if "skip_buzz" in cfg: self.skip_buzz_var.set(bool(cfg["skip_buzz"]))
+            if "skip_author_blacklist" in cfg: self.skip_author_blacklist_var.set(bool(cfg["skip_author_blacklist"]))
+            if "verify_existing_posts" in cfg: self.verify_existing_posts_var.set(bool(cfg["verify_existing_posts"]))
+            if "include_words" in cfg: self.include_words_var.set(cfg["include_words"])
+            if "exclude_words" in cfg: self.exclude_words_var.set(cfg["exclude_words"])
+            if "base_models" in cfg: self.base_models_var.set(cfg["base_models"])
+            if "tag_ids" in cfg: self.tag_ids_var.set(cfg["tag_ids"])
+            if "browsing_levels" in cfg:
+                for lvl, var in self.level_vars.items():
+                    var.set(lvl in cfg["browsing_levels"])
+            self._save_settings()
+            self.status_var.set(f"Применён пресет: {name}")
+            win.destroy()
+
+        def save_new() -> None:
+            name = simpledialog.askstring("Сохранить пресет", "Название пресета:", parent=win)
+            if not name:
+                return
+            store.save_preset(name, current_snapshot())
+            refresh()
+
+        def rename_sel() -> None:
+            old = selected_name()
+            if not old:
+                return
+            new = simpledialog.askstring("Переименовать пресет", "Новое название:", initialvalue=old, parent=win)
+            if new:
+                store.rename_preset(old, new)
+                refresh()
+
+        def delete_sel() -> None:
+            name = selected_name()
+            if name and store.delete_preset(name):
+                refresh()
+
+        def export_sel() -> None:
+            name = selected_name()
+            if not name:
+                return
+            out = filedialog.asksaveasfilename(parent=win, defaultextension=".json", initialfile=f"{name}.json")
+            if out:
+                store.export_preset(name, Path(out))
+
+        def import_file() -> None:
+            src = filedialog.askopenfilename(parent=win, filetypes=[("JSON", "*.json")])
+            if not src:
+                return
+            try:
+                store.import_preset(Path(src))
+                refresh()
+            except (OSError, ValueError, json.JSONDecodeError) as err:
+                messagebox.showerror("Импорт пресета", str(err), parent=win)
+
+        row1 = ttk.Frame(frame)
+        row1.pack(fill="x", pady=(0, 4))
+        ttk.Button(row1, text="Применить", command=apply_selected, style="Primary.TButton").pack(side="left")
+        ttk.Button(row1, text="Сохранить текущие…", command=save_new).pack(side="left", padx=4)
+        ttk.Button(row1, text="Переименовать…", command=rename_sel).pack(side="left", padx=4)
+        ttk.Button(row1, text="Удалить", command=delete_sel).pack(side="left")
+        row2 = ttk.Frame(frame)
+        row2.pack(fill="x")
+        ttk.Button(row2, text="Экспорт…", command=export_sel).pack(side="left")
+        ttk.Button(row2, text="Импорт…", command=import_file).pack(side="left", padx=4)
+        ttk.Button(row2, text="Закрыть", command=win.destroy).pack(side="right")
+        refresh()
+        install_shortcuts(win, {}, close=win.destroy)
 
     def _build_job(self, repair: bool = False) -> JobSpec:
         try:
