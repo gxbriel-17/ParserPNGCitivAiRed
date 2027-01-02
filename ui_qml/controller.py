@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -38,6 +39,7 @@ from core.batch_queue_store import load_batch_queue, save_batch_queue
 from core.civitai_url import parse_civitai_model_url
 from core.contracts import FilterPolicy, JobSpec
 from core.downloader_args import build_downloader_args
+from core.filter_profiles import valid_profile_name, validate_profile, validated_profiles
 from core.http_security import CivitaiApiRedirectHandler
 from core.settings_store import load_settings, save_settings
 from ui_qml.models import (
@@ -77,6 +79,8 @@ def _format_eta(seconds: float) -> str:
 
 
 class AppController(QObject):
+    storageChanged = Signal()
+    storageResult = Signal(str, str)
     batchStorageChanged = Signal()
     settingsChanged = Signal()
     urlStateChanged = Signal()
@@ -89,6 +93,12 @@ class AppController(QObject):
         self._settings_path = settings_path or resolve_settings_path()
         legacy = LEGACY_SETTINGS if self._settings_path != LEGACY_SETTINGS else None
         self._settings = load_settings(self._settings_path, legacy)
+        self._storage_info = {}
+        self._storage_pending = set()
+        self._storage_revision = 0
+        self.storageResult.connect(self._on_storage_result)
+        raw_profiles = self._settings.get("filter_profiles", {})
+        self._filter_profiles = validated_profiles(raw_profiles)
 
         # Sub-models exposed to QML
         cfg_dir = self._settings_path.parent
@@ -798,6 +808,138 @@ class AppController(QObject):
         self._browsing_levels = {int(x) for x in levels}
         self.settingsChanged.emit()
 
+    @Property("QStringList", notify=settingsChanged)
+    def filterProfiles(self) -> list[str]:
+        return sorted(self._filter_profiles, key=str.casefold)
+
+    def _profile_snapshot(self) -> dict:
+        return {
+            "browsing_levels": sorted(self._browsing_levels),
+            "orientation": self.orientation, "gender": self.gender, "strict_gender": self.strictGender,
+            "min_width": self.minWidth, "min_height": self.minHeight, "min_reactions": self.minReactions,
+            "require_meta": self.requireMeta, "include_words": self.includeWords, "exclude_words": self.excludeWords,
+            "skip_buzz": self.skipPromptBlacklist, "skip_author_blacklist": self.skipAuthorBlacklist,
+            "verify_existing_posts": self.verifyExistingPosts,
+        }
+
+    def _profile_name(self, name: str) -> str:
+        return next((key for key in self._filter_profiles if key.casefold() == name.strip().casefold()), "")
+
+    @Slot(str, result=bool)
+    def saveFilterProfile(self, name: str) -> bool:
+        name = name.strip()
+        existing = self._profile_name(name)
+        try:
+            if not valid_profile_name(name) or (not existing and len(self._filter_profiles) >= 30):
+                raise ValueError("Укажите допустимое имя до 60 символов. Максимум 30 профилей.")
+            profile = validate_profile(self._profile_snapshot())
+        except (TypeError, ValueError) as exc:
+            self.toastRequested.emit(str(exc), "warning")
+            return False
+        previous = dict(self._filter_profiles)
+        self._filter_profiles[existing or name] = profile
+        if not self.saveSettings():
+            self._filter_profiles = previous
+            return False
+        self.settingsChanged.emit()
+        return True
+
+    @Slot(str, result=bool)
+    def deleteFilterProfile(self, name: str) -> bool:
+        key = self._profile_name(name)
+        if not key:
+            return False
+        previous = self._filter_profiles.pop(key)
+        if not self.saveSettings():
+            self._filter_profiles[key] = previous
+            return False
+        self.settingsChanged.emit()
+        return True
+
+    @Slot(str, result=bool)
+    def applyFilterProfile(self, name: str) -> bool:
+        profile = self._filter_profiles.get(self._profile_name(name))
+        if not profile:
+            return False
+        self.setLevelPreset(profile["browsing_levels"])
+        for key, prop in {
+            "orientation": "orientation", "gender": "gender", "strict_gender": "strictGender",
+            "min_width": "minWidth", "min_height": "minHeight", "min_reactions": "minReactions",
+            "require_meta": "requireMeta", "include_words": "includeWords", "exclude_words": "excludeWords",
+            "skip_buzz": "skipPromptBlacklist", "skip_author_blacklist": "skipAuthorBlacklist",
+            "verify_existing_posts": "verifyExistingPosts",
+        }.items():
+            setattr(self, prop, profile[key])
+        return self.saveSettings()
+
+    @Slot()
+    def resetAdditionalFilters(self) -> None:
+        self.minWidth = self.minHeight = self.minReactions = "0"
+        self.requireMeta = False
+        self.includeWords = self.excludeWords = ""
+        self.saveSettings()
+
+    @Property(int, notify=storageChanged)
+    def storageRevision(self) -> int:
+        return self._storage_revision
+
+    @Slot(str, result=str)
+    def storageInfo(self, path: str) -> str:
+        path = path.strip()
+        if path in self._storage_pending:
+            return "Проверяем свободное место…"
+        return self._storage_info.get(path, "Свободное место ещё не проверено")
+
+    @Slot(str, result=str)
+    def outputPathPreview(self, path: str) -> str:
+        return os.path.abspath(os.path.expanduser(path.strip() or str(APP_DIR / "downloads")))
+
+    @Slot(str)
+    def inspectStorage(self, path: str) -> None:
+        path = path.strip()
+        if not path or path in self._storage_pending:
+            return
+        self._storage_pending.add(path)
+        self._storage_revision += 1
+        self.storageChanged.emit()
+        ref = weakref.ref(self)
+
+        def worker():
+            try:
+                folder = Path(path).expanduser().absolute()
+                while not folder.exists() and folder.parent != folder:
+                    folder = folder.parent
+                if not folder.is_dir():
+                    raise OSError("Путь не является папкой")
+                free = shutil.disk_usage(folder).free / (1024 ** 3)
+                message = f"Свободно {free:.1f} ГиБ"
+            except (OSError, ValueError) as exc:
+                message = f"Не удалось проверить место: {exc}"
+            target = ref()
+            if target is not None:
+                try:
+                    target.storageResult.emit(path, message)
+                except RuntimeError:
+                    pass
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    @Slot(str, str)
+    def _on_storage_result(self, path: str, message: str) -> None:
+        self._storage_pending.discard(path)
+        if len(self._storage_info) >= 32:
+            self._storage_info.clear()
+        self._storage_info[path] = message
+        self._storage_revision += 1
+        self.storageChanged.emit()
+
+    @Slot(str)
+    def copyText(self, text: str) -> None:
+        clipboard = QGuiApplication.clipboard()
+        if clipboard:
+            clipboard.setText(text)
+            self.toastRequested.emit("Путь скопирован", "info")
+
     # ---- URL parsing & async model title lookup ----
     def _parse_url_now(self, *, trigger_lookup: bool) -> None:
         raw = self._url.strip()
@@ -879,6 +1021,7 @@ class AppController(QObject):
                 return str(self._settings.get(key, "0"))
 
         candidate = {**self._settings,
+            "filter_profiles": self._filter_profiles,
             "url": self._url.strip(),
             "output": self._output_dir.strip(),
             "batch_destination": self._batch_destination,

@@ -149,6 +149,51 @@ def test_batch_queue_survives_restart_and_edits(tmp_path: Path, qapp):
     assert AppController(settings_path=settings).batchModel.items() == []
 
 
+def test_filter_profiles_persist_and_reset_only_additional_filters(tmp_path: Path, qapp):
+    path = tmp_path / "settings.json"
+    ctrl = AppController(settings_path=path)
+    ctrl.gender = "Только девушки"
+    ctrl.orientation = "Портрет"
+    ctrl.strictGender = True
+    ctrl.minWidth = "768"
+    ctrl.includeWords = "portrait"
+    ctrl.setLevelPreset([1, 2])
+    assert ctrl.saveFilterProfile("Портреты")
+    ctrl.resetAdditionalFilters()
+    assert ctrl.minWidth == "0" and ctrl.includeWords == ""
+    assert ctrl.gender == "Только девушки" and ctrl.strictGender
+    restored = AppController(settings_path=path)
+    assert restored.filterProfiles == ["Портреты"]
+    assert restored.applyFilterProfile("портреты")
+    assert restored.minWidth == "768" and restored.includeWords == "portrait"
+    assert restored.hasLevel(2) and not restored.hasLevel(4)
+    assert restored.deleteFilterProfile("Портреты")
+    assert AppController(settings_path=path).filterProfiles == []
+
+
+def test_invalid_filter_profile_does_not_replace_saved_profile(tmp_path: Path, qapp):
+    ctrl = AppController(settings_path=tmp_path / "settings.json")
+    assert ctrl.saveFilterProfile("Default")
+    ctrl.setLevelPreset([])
+    assert not ctrl.saveFilterProfile("Default")
+    assert ctrl.applyFilterProfile("Default")
+    assert ctrl.hasLevel(1)
+
+
+def test_storage_preview_checks_existing_parent_without_creating_folders(tmp_path: Path, qapp, qtbot):
+    ctrl = AppController(settings_path=tmp_path / "settings.json")
+    destination = tmp_path / "new" / "gallery"
+    preview = ctrl.outputPathPreview(str(destination))
+    assert preview == str(destination)
+    ctrl.inspectStorage(preview)
+    qtbot.waitUntil(lambda: "Свободно" in ctrl.storageInfo(preview), timeout=4000)
+    assert not destination.parent.exists()
+    file = tmp_path / "file.txt"
+    file.write_text("test", encoding="utf-8")
+    ctrl.inspectStorage(str(file))
+    qtbot.waitUntil(lambda: "Не удалось" in ctrl.storageInfo(str(file)), timeout=4000)
+
+
 def test_corrupt_batch_queue_is_preserved(tmp_path: Path, qapp):
     queue = tmp_path / "batch_queue.json"
     queue.write_text("{broken", encoding="utf-8")

@@ -161,6 +161,7 @@ ColumnLayout {
                     }
                 }
             }
+            StorageInfo { folder: controller.outputDir }
         }
 
         // Download parameters card

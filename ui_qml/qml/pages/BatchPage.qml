@@ -98,6 +98,8 @@ ScrollView {
             }
         }
 
+        StorageInfo { folder: controller.batchOutputDir }
+
         RowLayout {
             Layout.fillWidth: true
             spacing: Theme.sp8

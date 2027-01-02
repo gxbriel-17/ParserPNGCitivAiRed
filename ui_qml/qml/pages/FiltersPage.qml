@@ -44,6 +44,59 @@ ScrollView {
             }
         }
 
+        AppCard {
+            Layout.fillWidth: true
+            cardPadding: Theme.sp24
+            SectionHeader {
+                title: "Профили фильтров"
+                subtitle: "Сохраните текущий набор для повторного использования."
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                AppComboBox {
+                    id: profileChoice
+                    Layout.fillWidth: true
+                    model: controller.filterProfiles
+                    enabled: count > 0
+                    displayText: count > 0 ? currentText : "Нет сохранённых профилей"
+                }
+                AppButton {
+                    text: "Применить"
+                    enabled: profileChoice.count > 0
+                    onClicked: {
+                        if (controller.applyFilterProfile(profileChoice.currentText))
+                            toast.showToast("Профиль применён", "success")
+                    }
+                }
+                AppButton {
+                    text: "Удалить"
+                    enabled: profileChoice.count > 0
+                    onClicked: {
+                        confirmProfile.action = "delete"
+                        confirmProfile.profileName = profileChoice.currentText
+                        confirmProfile.open()
+                    }
+                }
+            }
+            Flow {
+                Layout.fillWidth: true
+                spacing: Theme.sp8
+                AppButton {
+                    text: "Сохранить как профиль…"
+                    onClicked: { profileNameField.text = ""; profileDialog.open() }
+                }
+                AppButton {
+                    text: "Сбросить дополнительные"
+                    tooltipText: "Сбрасывает размеры, реакции и условия метаданных. Пол и рейтинг сохраняются."
+                    onClicked: {
+                        confirmProfile.action = "reset"
+                        confirmProfile.profileName = ""
+                        confirmProfile.open()
+                    }
+                }
+            }
+        }
+
         GridLayout {
             Layout.fillWidth: true
             columns: page.availableWidth >= 820 ? 2 : 1
@@ -304,6 +357,72 @@ ScrollView {
                 }
                 Item { Layout.fillWidth: true }
                 AppButton { text: "Редактор авторов"; onClicked: page.openAuthorBlacklist() }
+            }
+        }
+    }
+
+    AppDialog {
+        id: profileDialog
+        heading: "Сохранить профиль"
+        subtitle: "Текущие фильтры будут сохранены локально."
+        width: Math.min(460, Overlay.overlay ? Overlay.overlay.width - 32 : 460)
+        contentItem: ColumnLayout {
+            spacing: Theme.sp12
+            AppTextField {
+                id: profileNameField
+                Layout.fillWidth: true
+                placeholderText: "Название профиля"
+                maximumLength: 60
+            }
+            AppButton {
+                Layout.alignment: Qt.AlignRight
+                variant: "primary"
+                text: "Сохранить"
+                enabled: profileNameField.text.trim().length > 0
+                onClicked: {
+                    let name = profileNameField.text.trim()
+                    let exists = controller.filterProfiles.some(p => p.toLowerCase() === name.toLowerCase())
+                    if (exists) {
+                        profileDialog.close()
+                        confirmProfile.action = "overwrite"
+                        confirmProfile.profileName = name
+                        confirmProfile.open()
+                    } else if (controller.saveFilterProfile(name)) {
+                        profileDialog.close()
+                        toast.showToast("Профиль сохранён", "success")
+                    }
+                }
+            }
+        }
+    }
+
+    AppDialog {
+        id: confirmProfile
+        property string action: ""
+        property string profileName: ""
+        heading: action === "delete" ? "Удалить профиль?" : action === "overwrite" ? "Заменить профиль?" : "Сбросить фильтры?"
+        subtitle: action === "reset" ? "Размеры, реакции и условия метаданных будут сброшены." : profileName
+        width: Math.min(460, Overlay.overlay ? Overlay.overlay.width - 32 : 460)
+        contentItem: RowLayout {
+            spacing: Theme.sp8
+            Item { Layout.fillWidth: true }
+            AppButton { text: "Отмена"; onClicked: confirmProfile.close() }
+            AppButton {
+                variant: confirmProfile.action === "delete" ? "danger" : "primary"
+                text: "Подтвердить"
+                onClicked: {
+                    if (confirmProfile.action === "delete") {
+                        if (controller.deleteFilterProfile(confirmProfile.profileName))
+                            toast.showToast("Профиль удалён", "success")
+                    } else if (confirmProfile.action === "overwrite") {
+                        if (controller.saveFilterProfile(confirmProfile.profileName))
+                            toast.showToast("Профиль сохранён", "success")
+                    } else {
+                        controller.resetAdditionalFilters()
+                        toast.showToast("Дополнительные фильтры сброшены", "info")
+                    }
+                    confirmProfile.close()
+                }
             }
         }
     }
