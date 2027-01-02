@@ -20,8 +20,8 @@ def detect_image_format(header: bytes) -> str | None:
     return None
 
 
-def validate_image_file(path: Path) -> tuple[bool, str]:
-    """Validate that a downloaded file is non-empty and has valid image magic bytes."""
+def validate_image_file(path: Path, *, deep_decode: bool = True) -> tuple[bool, str]:
+    """Validate that a downloaded file is non-empty, has valid magic bytes, and decodes cleanly."""
     if not path.is_file():
         return False, "file_missing"
     size = path.stat().st_size
@@ -32,7 +32,28 @@ def validate_image_file(path: Path) -> tuple[bool, str]:
     fmt = detect_image_format(header)
     if fmt is None:
         return False, "invalid_magic_bytes"
-    return True, fmt
+    if not deep_decode:
+        return True, fmt
+    try:
+        from PIL import Image
+        import warnings
+    except ImportError:
+        return True, fmt
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(path) as image:
+                decoded_fmt = (image.format or "").lower()
+                if decoded_fmt not in {"png", "jpeg", "webp", "avif", "gif"}:
+                    return False, "unsupported_format"
+                image.verify()
+            with Image.open(path) as image:
+                image.load()
+        return True, decoded_fmt
+    except (Image.DecompressionBombError, Image.DecompressionBombWarning):
+        return False, "decompression_bomb"
+    except (OSError, ValueError, SyntaxError):
+        return False, "corrupt_image"
 
 
 def validate_video_file(path: Path) -> tuple[bool, str]:

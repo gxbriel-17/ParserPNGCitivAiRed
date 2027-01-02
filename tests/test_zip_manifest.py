@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 import sqlite3
 import tempfile
@@ -26,7 +27,11 @@ class ZipManifestTests(unittest.TestCase):
             source = root / "images"
             source.mkdir()
             image = source / "123.png"
-            image.write_bytes(b"\x89PNG\r\n\x1a\nsynthetic")
+            image.write_bytes(
+                base64.b64decode(
+                    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+                )
+            )
             (source / "untracked.png").write_bytes(b"not an image")
             database = root / "tracking.sqlite"
             self.create_db(database, [

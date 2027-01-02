@@ -29,6 +29,7 @@ if PROJECT_ROOT not in sys.path:
 from core.validator import validate_image_file, validate_video_file
 from core.api_rate_limiter import ApiRateLimiter, ApiRateLimitPaused
 from core.author_blocklist import AuthorBlocklist, parse_author_entries
+from core.dedup import compute_file_sha256, find_existing_by_sha256, migrate_tracked_images_dedup_schema
 from core.gallery_recovery import GalleryRecoveryStore
 from core.model_info import write_model_info
 
@@ -505,6 +506,7 @@ class CivitaiDownloader:
 
             # Issue #58: Migrate database to add target tracking
             self._migrate_database_add_target_tracking(cursor)
+            migrate_tracked_images_dedup_schema(cursor)
 
             self.db_conn.commit()
             self.logger.debug("Database schema initialized successfully (Relational Tags).")
@@ -1305,7 +1307,20 @@ class CivitaiDownloader:
         )
         return True
 
-    async def mark_image_as_downloaded(self, image_id: str, image_path: str, quality: str, tags: Optional[List[str]] = None, url: Optional[str] = None, checkpoint_name: Optional[str] = None, context: Optional[str] = None) -> None:
+    async def mark_image_as_downloaded(
+        self,
+        image_id: str,
+        image_path: str,
+        quality: str,
+        tags: Optional[List[str]] = None,
+        url: Optional[str] = None,
+        checkpoint_name: Optional[str] = None,
+        context: Optional[str] = None,
+        sha256: Optional[str] = None,
+        post_id: Optional[str] = None,
+        canonical_path: Optional[str] = None,
+        role: Optional[str] = None,
+    ) -> None:
         """Marks image as downloaded in DB (INSERT OR REPLACE image, DELETE/INSERT tags).
 
         Args:
@@ -1336,15 +1351,36 @@ class CivitaiDownloader:
             parts = context.split(':', 1)
             target_type, target_value = parts[0], parts[1]
 
+        resolved_sha256 = sha256
+        if resolved_sha256 is None and image_path and os.path.isfile(image_path):
+            try:
+                resolved_sha256 = compute_file_sha256(Path(image_path))
+            except OSError:
+                resolved_sha256 = None
+
         async with self.tracking_lock: # Lock for the entire transaction
              cursor = self.db_conn.cursor()
              try:
-                 # 1. Upsert main image data (Issue #58: Added target tracking)
+                 # 1. Upsert main image data (Issue #58: Added target tracking + Issue #16 dedup/provenance)
                  cursor.execute('''
                      INSERT OR REPLACE INTO tracked_images
-                     (image_key, image_id, quality, path, download_date, url, checkpoint_name, target_type, target_value)
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                 ''', (image_key, image_id_str, quality, image_path, current_date, url, checkpoint_name, target_type, target_value))
+                     (image_key, image_id, quality, path, download_date, url, checkpoint_name, target_type, target_value, sha256, post_id, canonical_path, role)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 ''', (
+                     image_key,
+                     image_id_str,
+                     quality,
+                     image_path,
+                     current_date,
+                     url,
+                     checkpoint_name,
+                     target_type,
+                     target_value,
+                     resolved_sha256,
+                     str(post_id) if post_id is not None else None,
+                     canonical_path or image_path,
+                     role,
+                 ))
                  # 2. Delete existing tags for this image
                  cursor.execute('DELETE FROM image_tags WHERE image_key = ?', (image_key,))
                  # 3. Insert new tags if any
@@ -2090,6 +2126,43 @@ class CivitaiDownloader:
                      if base_model:
                          model_name_for_meta = base_model
                          checkpoint_name = base_model
+             tags_to_mark = [current_tag] if current_tag else []
+             item_post_id = str(item.get("postId")) if item.get("postId") is not None else None
+             item_role = "carousel_extra" if carousel_extra else "primary"
+             file_sha256 = None
+             if os.path.isfile(final_image_path):
+                 try:
+                     file_sha256 = compute_file_sha256(Path(final_image_path))
+                 except OSError:
+                     file_sha256 = None
+             dup_match = None
+             if file_sha256 and getattr(self, "db_conn", None):
+                 dup_match = find_existing_by_sha256(self.db_conn, file_sha256, self.quality, scope_dir=Path(target_dir))
+             if dup_match and dup_match[0] != str(image_id):
+                 canonical = dup_match[1]
+                 try:
+                     os.remove(final_image_path)
+                 except OSError:
+                     pass
+                 self.skipped_reasons_summary["Duplicate content (SHA-256)"] = (
+                     self.skipped_reasons_summary.get("Duplicate content (SHA-256)", 0) + 1
+                 )
+                 self.logger.info(f"Deduplicated image {image_id} -> existing {canonical} (sha256={file_sha256[:12]})")
+                 await self.mark_image_as_downloaded(
+                     str(image_id),
+                     canonical,
+                     self.quality,
+                     tags=tags_to_mark,
+                     url=item.get('url'),
+                     checkpoint_name=checkpoint_name,
+                     context=parent_result_key,
+                     sha256=file_sha256,
+                     post_id=item_post_id,
+                     canonical_path=canonical,
+                     role=item_role,
+                 )
+                 return
+
              if result_entry: result_entry['success_count'] += 1
 
              # Issue #8: Increment download counters
@@ -2112,8 +2185,19 @@ class CivitaiDownloader:
                      for mv_id in model_version_ids:
                          self.per_model_counts[mv_id] = self.per_model_counts.get(mv_id, 0) + 1
 
-             tags_to_mark = [current_tag] if current_tag else []
-             await self.mark_image_as_downloaded(str(image_id), final_image_path, self.quality, tags=tags_to_mark, url=item.get('url'), checkpoint_name=checkpoint_name, context=parent_result_key)
+             await self.mark_image_as_downloaded(
+                 str(image_id),
+                 final_image_path,
+                 self.quality,
+                 tags=tags_to_mark,
+                 url=item.get('url'),
+                 checkpoint_name=checkpoint_name,
+                 context=parent_result_key,
+                 sha256=file_sha256,
+                 post_id=item_post_id,
+                 canonical_path=final_image_path,
+                 role=item_role,
+             )
              self._update_disk_image_indexes(str(image_id), None, final_image_path)
              if not getattr(self.args, "no_meta_files", False):
                  await self._write_meta_data(meta, base_path_no_ext, str(image_id), username, base_model=model_name_for_meta)

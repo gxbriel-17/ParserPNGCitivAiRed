@@ -193,7 +193,10 @@ class AuthorBlocklistAndCarouselTests(unittest.TestCase):
     def test_verify_local_gallery_posts_batches_and_preserves_audit_cursor(self):
         async def run():
             with tempfile.TemporaryDirectory() as tmpdir:
-                png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+                import base64
+                png_bytes = base64.b64decode(
+                    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+                )
                 model_dir = Path(tmpdir) / "Model_ID_Search" / "TestModel [123]"
                 pg_dir = model_dir / "PG"
                 pg_dir.mkdir(parents=True, exist_ok=True)
@@ -272,10 +275,16 @@ class AuthorBlocklistAndCarouselTests(unittest.TestCase):
                 dl._complete_known_gallery_carousels = spy_complete
 
                 class FakeStreamResp:
-                    def __init__(self):
+                    def __init__(self, url: str = ""):
+                        import hashlib, io
+                        from PIL import Image
+                        h = hashlib.md5(url.encode("utf-8")).digest()
+                        buf = io.BytesIO()
+                        Image.new("RGB", (1, 1), (h[0], h[1], h[2])).save(buf, format="PNG")
+                        self.payload = buf.getvalue()
                         self.status_code = 200
                         self.reason_phrase = "OK"
-                        self.headers = {"Content-Type": "image/png", "content-length": str(len(png_bytes))}
+                        self.headers = {"Content-Type": "image/png", "content-length": str(len(self.payload))}
 
                     async def __aenter__(self):
                         return self
@@ -287,7 +296,7 @@ class AuthorBlocklistAndCarouselTests(unittest.TestCase):
                         return None
 
                     async def aiter_bytes(self):
-                        yield png_bytes
+                        yield self.payload
 
                 class FakeClient:
                     is_closed = False
@@ -311,7 +320,7 @@ class AuthorBlocklistAndCarouselTests(unittest.TestCase):
                         raise AssertionError(f"Unexpected URL: {url}")
 
                     def stream(self, method, url, **kwargs):
-                        return FakeStreamResp()
+                        return FakeStreamResp(url)
 
                     async def aclose(self):
                         self.is_closed = True

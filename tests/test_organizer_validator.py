@@ -1,3 +1,4 @@
+import base64
 import json
 import tempfile
 import unittest
@@ -5,6 +6,10 @@ from pathlib import Path
 
 from core.organizer import GroupManifest, ManifestItem, post_group_dir, sanitize_segment
 from core.validator import atomic_write_bytes, detect_image_format, validate_image_file, validate_video_file
+
+VALID_1X1_PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+)
 
 
 class TestOrganizerAndValidator(unittest.TestCase):
@@ -19,7 +24,7 @@ class TestOrganizerAndValidator(unittest.TestCase):
     def test_atomic_write_and_validate(self):
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "img.png"
-            digest = atomic_write_bytes(target, b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+            digest = atomic_write_bytes(target, VALID_1X1_PNG)
             self.assertEqual(len(digest), 64)
             ok, fmt = validate_image_file(target)
             self.assertTrue(ok)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 import sys
 import tempfile
@@ -65,7 +66,9 @@ class AtomicDownloaderWriteTests(unittest.IsolatedAsyncioTestCase):
         return downloader
 
     async def test_valid_image_is_promoted_atomically_from_part_file(self):
-        body = b"\x89PNG\r\n\x1a\n" + b"synthetic-png"
+        body = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        )
         downloader = self.make_downloader(_Response(body, "image/png"))
         with tempfile.TemporaryDirectory() as tmp:
             success, path, reason = await downloader.download_image({"id": 41, "url": "https://image.civitai.com/test.png", "type": "image"}, tmp)

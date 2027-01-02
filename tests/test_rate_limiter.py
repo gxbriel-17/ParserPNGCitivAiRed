@@ -90,7 +90,12 @@ class FakeDownloadClient:
                 outer.in_flight += 1
                 outer.max_in_flight = max(outer.max_in_flight, outer.in_flight)
                 await asyncio.sleep(0.05)
-                return FakeStreamResponse(outer.png_bytes)
+                import hashlib, io
+                from PIL import Image
+                h = hashlib.md5(url.encode("utf-8")).digest()
+                buf = io.BytesIO()
+                Image.new("RGB", (1, 1), (h[0], h[1], h[2])).save(buf, format="PNG")
+                return FakeStreamResponse(buf.getvalue())
 
             async def __aexit__(self_inner, exc_type, exc, tb):
                 outer.in_flight -= 1
@@ -285,7 +290,7 @@ class BalancedVersionIntegrationTests(unittest.TestCase):
             store.close()
             for i in (1001, 2001):
                 path = target / "PG" / f"{i}.png"
-                path.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+                path.write_bytes(__import__("base64").b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="))
                 await dl.mark_image_as_downloaded(str(i), str(path), dl.quality, context="model:99")
             calls = []
             def handler(url, _):
@@ -296,7 +301,7 @@ class BalancedVersionIntegrationTests(unittest.TestCase):
                     {"id": base + n, "postId": pid, "username": "artist", "browsingLevel": 1,
                      "url": f"https://image.civitai.com/{base+n}.png"} for n in (1, 2)], "metadata": {}})
             api = FakeApiClient(handler)
-            downloads = FakeDownloadClient(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+            downloads = FakeDownloadClient(__import__("base64").b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="))
             class HybridClient:
                 is_closed = False
                 async def get(self, url, **kwargs):
@@ -329,7 +334,7 @@ class BalancedVersionIntegrationTests(unittest.TestCase):
             target = Path(directory) / "gallery"
             (target / "PG").mkdir(parents=True)
             original = target / "PG" / "1001.png"
-            original.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+            original.write_bytes(__import__("base64").b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="))
             store = GalleryRecoveryStore(str(target))
             store.remember_images([{"id": 1001, "postId": 77, "username": "artist", "browsingLevel": 1}])
             store.close()
@@ -343,7 +348,7 @@ class BalancedVersionIntegrationTests(unittest.TestCase):
                      "url": f"https://image.civitai.com/{n}.png"} for n in (1001, 1002)
                 ], "metadata": {}})
             api = FakeApiClient(handler)
-            downloads = FakeDownloadClient(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+            downloads = FakeDownloadClient(__import__("base64").b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="))
             class HybridClient:
                 is_closed = False
                 async def get(self, url, **kwargs):
@@ -403,7 +408,7 @@ class BalancedVersionIntegrationTests(unittest.TestCase):
                          for n in range(1, counts[version] + 1)]
                 return FakeResponse(200, json_data={"items": items, "metadata": {}})
             api = FakeApiClient(handler)
-            downloads = FakeDownloadClient(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+            downloads = FakeDownloadClient(__import__("base64").b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="))
             class HybridClient:
                 is_closed = False
                 async def get(self, url, **kwargs):
@@ -560,7 +565,7 @@ class TestApiRateLimiter(unittest.TestCase):
     def test_pause_saves_cursor_and_resumes_carousel_without_duplicate_posts(self):
         async def run():
             with tempfile.TemporaryDirectory() as tmpdir:
-                png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+                png_bytes = __import__("base64").b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
                 dl = make_downloader(tmpdir, max_new_images=2)
                 dl.api_limiter = ApiRateLimiter(interval=0.01, max_wait=0.05, max_attempts=2)
 
@@ -673,7 +678,7 @@ class TestApiRateLimiter(unittest.TestCase):
     def test_image_download_concurrency_stays_at_5_independent_of_api_limiter(self):
         async def run():
             with tempfile.TemporaryDirectory() as tmpdir:
-                png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+                png_bytes = __import__("base64").b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
                 dl = make_downloader(tmpdir, semaphore_limit=5)
                 # Even if API limiter has a huge interval, CDN image downloads must run 5 in parallel
                 dl.api_limiter = ApiRateLimiter(interval=5.0)
