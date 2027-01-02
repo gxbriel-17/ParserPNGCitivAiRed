@@ -6,6 +6,7 @@ import "../components"
 
 ScrollView {
     id: page
+    signal openSection(int index)
     clip: true
     contentWidth: availableWidth
 
@@ -19,6 +20,17 @@ ScrollView {
             font.pixelSize: Theme.fontPageTitle
             font.weight: Font.DemiBold
             color: Theme.textPrimary
+        }
+
+        AppCard {
+            Layout.fillWidth: true
+            SectionHeader { title: "Разделы" }
+            RowLayout {
+                AppButton { text: "Фильтры"; onClicked: page.openSection(2) }
+                AppButton { text: "ЧС промптов"; onClicked: page.openSection(3) }
+                AppButton { text: "ЧС авторов"; onClicked: page.openSection(4) }
+                AppButton { text: "История"; onClicked: page.openSection(5) }
+            }
         }
 
         AppCard {

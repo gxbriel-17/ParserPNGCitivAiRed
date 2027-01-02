@@ -34,7 +34,7 @@ def test_qml_loads_and_navigates_without_errors(qml_env, qapp):
     engine, _ctrl, msgs, _tmp = qml_env
     assert len(engine.rootObjects()) == 1
     win = engine.rootObjects()[0]
-    for idx in range(7):
+    for idx in range(8):
         win.setProperty("currentPage", idx)
         qapp.processEvents()
     assert [msg for msg in msgs if not msg.startswith('QFontDatabase: Cannot find font directory')] == []

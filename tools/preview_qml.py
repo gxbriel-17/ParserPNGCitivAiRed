@@ -7,13 +7,14 @@ from pathlib import Path
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--output", default="target/qml-preview.png")
-parser.add_argument("--page", type=int, default=2, choices=range(7))
+parser.add_argument("--page", type=int, default=2, choices=range(8))
 parser.add_argument("--width", type=int, default=1440)
 parser.add_argument("--height", type=int, default=900)
 parser.add_argument("--dark", action="store_true")
 parser.add_argument("--open-filters", action="store_true")
 parser.add_argument("--open-log", action="store_true")
 parser.add_argument("--hover", nargs=2, type=int, metavar=("X", "Y"), help="Move the pointer to a window coordinate before capture")
+parser.add_argument("--demo-collections", action="store_true")
 parser.add_argument("--demo-progress", action="store_true", help="Show simulated carousel progress without downloading")
 args = parser.parse_args()
 os.environ.setdefault("QT_QUICK_BACKEND", "software")
@@ -58,6 +59,17 @@ with tempfile.TemporaryDirectory(prefix="qml-preview-") as temp:
         from PySide6.QtCore import QPoint
         from PySide6.QtTest import QTest
         QTimer.singleShot(300, lambda: QTest.mouseMove(window, QPoint(*args.hover)))
+
+    if args.demo_collections:
+        def demo_collections():
+            controller._collections = [
+                {"name": "Illustration [123]", "count": 820, "bytes": 856000000, "latest": 1798761600,
+                 "state": "Есть изображения", "url": "https://civitai.com/models/123", "path": "C:/Gallery/Example"},
+                {"name": "Portraits [456]", "count": 215, "bytes": 312000000, "latest": 1798675200,
+                 "state": "Есть изображения", "url": "https://civitai.com/models/456", "path": "C:/Gallery/Portraits"},
+            ]
+            controller.collectionsChanged.emit()
+        QTimer.singleShot(300, demo_collections)
 
     def capture():
         out = Path(args.output)

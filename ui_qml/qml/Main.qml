@@ -22,7 +22,7 @@ ApplicationWindow {
     // Global Keyboard Shortcuts
     Shortcut { sequence: "Ctrl+1"; onActivated: win.currentPage = 0 }
     Shortcut { sequence: "Ctrl+2"; onActivated: win.currentPage = 1 }
-    Shortcut { sequence: "Ctrl+3"; onActivated: win.currentPage = 2 }
+    Shortcut { sequence: "Ctrl+3"; onActivated: win.currentPage = 7 }
     Shortcut { sequence: "Ctrl+4"; onActivated: win.currentPage = 3 }
     Shortcut { sequence: "Ctrl+5"; onActivated: win.currentPage = 4 }
     Shortcut { sequence: "Ctrl+6"; onActivated: win.currentPage = 5 }
@@ -128,17 +128,14 @@ ApplicationWindow {
             id: sidebar
             Layout.fillHeight: true
             compact: win.width < 1100
-            currentIndex: win.currentPage
+            currentIndex: [0, 1, 7, 6].indexOf(win.currentPage) >= 0 ? [0, 1, 7, 6].indexOf(win.currentPage) : 3
             items: [
-                { label: "Загрузка", icon: "↓", shortcut: "Ctrl+1" },
-                { label: "Пакетная загрузка", icon: "☰", shortcut: "Ctrl+2", badge: controller.batchModel.rowCount() > 0 ? String(controller.batchModel.rowCount()) : "" },
-                { label: "Фильтры", icon: "▽", shortcut: "Ctrl+3" },
-                { label: "ЧС промптов", icon: "⊘", shortcut: "Ctrl+4" },
-                { label: "ЧС авторов", icon: "⊗", shortcut: "Ctrl+5" },
-                { label: "История", icon: "◷", shortcut: "Ctrl+6" },
+                { label: "Скачивание", icon: "↓", shortcut: "Ctrl+1" },
+                { label: "Очередь", icon: "☰", shortcut: "Ctrl+2", badge: controller.batchModel.rowCount() > 0 ? String(controller.batchModel.rowCount()) : "" },
+                { label: "Коллекции", icon: "▤", shortcut: "Ctrl+3" },
                 { label: "Настройки", icon: "⚙", shortcut: "Ctrl+7" }
             ]
-            onNavigate: index => win.currentPage = index
+            onNavigate: index => win.currentPage = [0, 1, 7, 6][index]
         }
 
         // Main Workspace + Top Header + Persistent Bottom Bar
@@ -176,7 +173,7 @@ ApplicationWindow {
                             color: Theme.textSecondary
                         }
                         Text {
-                            text: (sidebar.items && sidebar.items[win.currentPage]) ? sidebar.items[win.currentPage].label : ""
+                            text: ["Скачивание", "Очередь", "Фильтры", "ЧС промптов", "ЧС авторов", "История", "Настройки", "Коллекции"][win.currentPage] || ""
                             font.family: Theme.fontFamily
                             font.pixelSize: Theme.fontCardTitle
                             font.weight: Font.DemiBold
@@ -258,7 +255,10 @@ ApplicationWindow {
                     PromptBlacklistPage { }
                     AuthorBlacklistPage { }
                     HistoryPage { }
-                    SettingsPage { }
+                    SettingsPage {
+                        onOpenSection: index => win.currentPage = index
+                    }
+                    CollectionsPage { }
                 }
             }
 

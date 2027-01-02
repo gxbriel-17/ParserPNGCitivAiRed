@@ -80,6 +80,8 @@ def _format_eta(seconds: float) -> str:
 
 
 class AppController(QObject):
+    collectionsChanged = Signal()
+    collectionsReady = Signal(object)
     storageChanged = Signal()
     storageResult = Signal(str, str)
     batchStorageChanged = Signal()
@@ -94,6 +96,9 @@ class AppController(QObject):
         self._settings_path = settings_path or resolve_settings_path()
         legacy = LEGACY_SETTINGS if self._settings_path != LEGACY_SETTINGS else None
         self._settings = load_settings(self._settings_path, legacy)
+        self._collections = []
+        self._collections_generation = 0
+        self.collectionsReady.connect(self._on_collections_ready)
         self._storage_info = {}
         self._storage_pending = set()
         self._storage_revision = 0
@@ -1490,11 +1495,63 @@ class AppController(QObject):
         self.logModel.append(f"Запуск: {job.source_url}")
         self._start_qprocess(sys.executable, args)
 
+    @Property("QVariantList", notify=collectionsChanged)
+    def collections(self):
+        return self._collections
+
+    @Slot()
+    def refreshCollections(self):
+        from core.collection_catalog import discover_collections
+        root = Path(self._output_dir.strip() or APP_DIR / "downloads").expanduser().resolve()
+        self._collections_generation += 1
+        generation = self._collections_generation
+        def scan():
+            try:
+                rows = discover_collections(root)
+            except OSError:
+                rows = []
+            self.collectionsReady.emit((generation, rows))
+        threading.Thread(target=scan, daemon=True).start()
+
+    @Slot(object)
+    def _on_collections_ready(self, payload):
+        generation, rows = payload
+        if generation == self._collections_generation:
+            self._collections = rows
+            self.collectionsChanged.emit()
+
+    @Slot(int)
+    def auditCollectionAt(self, index):
+        if 0 <= index < len(self._collections):
+            self._start_collection_audit(Path(self._collections[index]["path"]))
+
+    @Slot(int)
+    def openCollectionAt(self, index):
+        if 0 <= index < len(self._collections):
+            from PySide6.QtCore import QUrl
+            from PySide6.QtGui import QDesktopServices
+            QDesktopServices.openUrl(QUrl.fromLocalFile(self._collections[index]["path"]))
+
+    @Slot(int)
+    def updateCollectionAt(self, index):
+        if 0 <= index < len(self._collections):
+            url = self._collections[index]["url"]
+            try:
+                parse_civitai_model_url(url)
+            except ValueError:
+                self.toastRequested.emit("Для этой коллекции нет ссылки модели.", "warning")
+                return
+            self.url = url
+            self.startCollectionUpdate()
+
     @Slot()
     def startCollectionAudit(self):
+        root = Path(self._output_dir.strip() or APP_DIR / "downloads").expanduser().resolve()
+        self._start_collection_audit(root)
+
+    def _start_collection_audit(self, root):
         if self._running:
             return
-        root = Path(self._output_dir.strip() or APP_DIR / "downloads").expanduser().resolve()
         if not root.is_dir():
             self.toastRequested.emit("Папка коллекции не найдена.", "error")
             return
