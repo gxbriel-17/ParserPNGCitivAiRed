@@ -987,10 +987,11 @@ class CivitaiDownloader:
                 if os.path.exists(destination):
                     if filecmp.cmp(source, destination, shallow=False):
                         os.remove(source)
-                    elif source_is_staged:
-                        os.replace(source, destination)
                     else:
-                        self.logger.warning(f"Cannot organize Gallery image {image_id}: different file already exists at {destination}")
+                        self.logger.warning(
+                            "Cannot organize Gallery image %s: different file already exists at %s; keeping %s",
+                            image_id, destination, source,
+                        )
                         continue
                 else:
                     os.replace(source, destination)
@@ -1000,10 +1001,11 @@ class CivitaiDownloader:
                     old_meta = old_stem + suffix
                     if os.path.isfile(old_meta):
                         new_meta = new_stem + suffix
-                        if source_is_staged:
-                            os.replace(old_meta, new_meta)
-                        elif os.path.exists(new_meta):
-                            os.remove(old_meta)
+                        if os.path.exists(new_meta):
+                            if filecmp.cmp(old_meta, new_meta, shallow=False):
+                                os.remove(old_meta)
+                            else:
+                                self.logger.warning("Keeping conflicting metadata %s", old_meta)
                         else:
                             os.replace(old_meta, new_meta)
                 self._update_disk_image_indexes(image_id, source, destination)

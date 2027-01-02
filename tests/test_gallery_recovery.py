@@ -114,6 +114,27 @@ class GalleryRecoveryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             asyncio.run(run(directory))
 
+    def test_organizer_preserves_conflicting_staged_image(self):
+        async def run(directory):
+            root = Path(directory)
+            incoming = root / ".incoming"
+            incoming.mkdir()
+            (incoming / "1.png").write_bytes(b"new")
+            (root / "R").mkdir()
+            (root / "R" / "1.png").write_bytes(b"existing")
+            dl = CivitaiDownloader.__new__(CivitaiDownloader)
+            dl.logger = logging.getLogger("test")
+            dl._disk_image_indexes = {}
+            dl.quality = "HD"
+            dl._report_stage_progress = lambda *args, **kwargs: None
+            dl.mark_image_as_downloaded = AsyncMock()
+            await dl._organize_model_gallery(directory, [{"id": 1, "postId": 7, "browsingLevel": 4}], "model:1")
+            self.assertEqual((incoming / "1.png").read_bytes(), b"new")
+            self.assertEqual((root / "R" / "1.png").read_bytes(), b"existing")
+            dl.mark_image_as_downloaded.assert_not_awaited()
+        with tempfile.TemporaryDirectory() as directory:
+            asyncio.run(run(directory))
+
     def test_batch_tracking_checks_context_quality_and_disk(self):
         async def run(directory):
             dl = CivitaiDownloader.__new__(CivitaiDownloader)
