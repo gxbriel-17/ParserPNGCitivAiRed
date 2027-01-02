@@ -1503,6 +1503,7 @@ class AppController(QObject):
         self.saveSettings()
         self._pending_zip_args = None
         self._reset_run_metrics("Поиск по тегам", ", ".join(ids), bool(job.image_limit), float(job.image_limit or 100))
+        self._primary_limit = job.image_limit
         self._run_mode = "single"
         self._current_run_meta = {"modelName": "Теги " + ", ".join(ids), "targetUrl": "", "recoveryStatus": "Поиск по тегам"}
         self._start_qprocess(sys.executable, ["-u", str(DOWNLOADER), *args])

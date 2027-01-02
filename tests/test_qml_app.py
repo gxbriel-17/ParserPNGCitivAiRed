@@ -331,3 +331,12 @@ def test_selected_tag_labels_and_removal(tmp_path, qapp):
     assert ctrl.selectedImageTags == [{"id": "4", "name": "anime"}, {"id": "66", "name": "person"}]
     ctrl.removeImageTag("4")
     assert ctrl.globalTags == "66"
+
+
+def test_tag_download_displays_configured_limit(tmp_path, qapp, monkeypatch):
+    ctrl = AppController(settings_path=tmp_path / "settings.json")
+    ctrl.imageLimit = "50"
+    ctrl.globalTags = "4"
+    monkeypatch.setattr(ctrl, "_start_qprocess", lambda *args, **kwargs: None)
+    ctrl.startGlobalTagSearch()
+    assert ctrl.primaryLimit == 50

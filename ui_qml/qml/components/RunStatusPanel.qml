@@ -86,7 +86,9 @@ Rectangle {
                 Layout.fillWidth: true
             }
             Text {
-                text: panel.known ? Math.min(panel.done, panel.total) + " / " + panel.total + "  ·  " + panel.percent + "%" : "Объём уточняется"
+                text: panel.known ? Math.min(panel.done, panel.total) + " / " + panel.total
+                      + (controller.stageName === "Проверка каруселей" ? " постов" : "")
+                      + "  ·  " + panel.percent + "%" : "Объём уточняется"
                 font.family: Theme.monoFamily
                 font.pixelSize: Theme.fontBody
                 color: Theme.textSecondary
@@ -122,7 +124,7 @@ Rectangle {
             Layout.fillWidth: true
             spacing: Theme.sp16
             Text {
-                text: "Основные  " + controller.primaryCount + (controller.primaryLimit > 0 ? " / " + controller.primaryLimit : " · без лимита")
+                text: "Основные  " + controller.primaryCount + (controller.primaryLimit > 0 ? " / " + controller.primaryLimit : " · без лимита основных")
                 color: Theme.textPrimary
                 font.family: Theme.fontFamily
                 font.pixelSize: Theme.fontBody
@@ -165,7 +167,7 @@ Rectangle {
             Item { Layout.fillWidth: true }
             Text {
                 visible: controller.running && (panel.stageKnown ? controller.stageRate > 0 : controller.elapsedSeconds >= 5 && controller.downloadRate > 0)
-                text: (panel.stageKnown ? controller.stageRate : controller.downloadRate).toFixed(1) + " изобр./с"
+                text: (panel.stageKnown ? controller.stageRate : controller.downloadRate).toFixed(1) + (controller.stageName === "Проверка каруселей" ? " постов/с" : " изобр./с")
                 color: Theme.textSecondary
                 font.family: Theme.fontFamily
                 font.pixelSize: Theme.fontCaption
