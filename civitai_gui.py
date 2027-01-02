@@ -22,6 +22,7 @@ from core.batch_download import (batch_folder, count_images, discover_urls, load
                                  source_folder_names, validate_destination)
 from core.civitai_url import parse_civitai_model_url
 from core.blocklist import BlocklistConfig, MALE_STRICT_CATEGORY
+from core.collection_manager import filter_and_sort_collections, scan_collections
 from core.contracts import FilterPolicy, JobSpec
 from core.downloader_args import build_downloader_args
 from core.http_security import CivitaiApiRedirectHandler
@@ -361,6 +362,18 @@ class CivitaiGui:
                   style="Hint.TLabel").grid(row=9, column=1, sticky="w")
 
         extra, e = card(cards, "04  Дополнительные фильтры")
+        extra_visible = tk.BooleanVar(value=True)
+        def _toggle_extra() -> None:
+            if extra_visible.get():
+                e.pack_forget()
+                extra_visible.set(False)
+                toggle_extra_btn.configure(text="Показать фильтры ▸")
+            else:
+                e.pack(fill="both", expand=True)
+                extra_visible.set(True)
+                toggle_extra_btn.configure(text="Свернуть фильтры ▾")
+        toggle_extra_btn = ttk.Button(extra, text="Свернуть фильтры ▾", command=_toggle_extra)
+        toggle_extra_btn.pack(anchor="e", pady=(0, 4))
         e.columnconfigure(0, weight=1)
         e.columnconfigure(1, weight=1)
         dimensions = ttk.Frame(e, style="Card.TFrame")
@@ -459,6 +472,7 @@ class CivitaiGui:
         self.repair_button.pack(side="left", padx=(0, 8))
         self.batch_button = ttk.Button(actions, text="Пакетная загрузка…", command=self._open_batch)
         self.batch_button.pack(side="left", padx=(0, 8))
+        ttk.Button(actions, text="Коллекции…", command=self._open_collection_manager).pack(side="left", padx=(0, 8))
         ttk.Button(actions, text="Открыть папку", command=self._open_output).pack(side="right")
         ttk.Button(actions, text="Клавиши · F1", command=self._shortcut_help).pack(side="right", padx=(0, 8))
         progress = ttk.Frame(footer)
@@ -822,6 +836,84 @@ class CivitaiGui:
                             ("done", 1 if failures else 0, None, f"Пакет завершён. Ошибок моделей: {failures}."))
         except Exception as error:
             self.events.put(("error", f"Пакетная загрузка: {error}"))
+
+    def _open_collection_manager(self) -> None:
+        root_dir = Path(self.output_var.get().strip() or ".").expanduser()
+        win = tk.Toplevel(self.root)
+        win.title("Менеджер коллекций")
+        win.transient(self.root)
+        win.grab_set()
+        frame = ttk.Frame(win, padding=12)
+        frame.pack(fill="both", expand=True)
+
+        top = ttk.Frame(frame)
+        top.pack(fill="x", pady=(0, 8))
+        query_var = tk.StringVar()
+        sort_var = tk.StringVar(value="date")
+        ttk.Label(top, text="Поиск:").pack(side="left")
+        ttk.Entry(top, textvariable=query_var, width=28).pack(side="left", padx=(6, 12))
+        ttk.Label(top, text="Сортировка:").pack(side="left")
+        ttk.Combobox(top, textvariable=sort_var, values=("date", "files", "size", "name"), state="readonly", width=10).pack(side="left", padx=6)
+
+        tree = ttk.Treeview(frame, columns=("id", "kind", "files", "size", "date", "status"), show="headings", height=14)
+        for col, title, w in (
+            ("id", "ID", 90),
+            ("kind", "Тип", 110),
+            ("files", "Файлов", 70),
+            ("size", "Размер МБ", 90),
+            ("date", "Обновлено", 130),
+            ("status", "Статус", 120),
+        ):
+            tree.heading(col, text=title)
+            tree.column(col, width=w, anchor="w")
+        tree.pack(fill="both", expand=True, pady=(0, 8))
+
+        cached: list = []
+
+        def render(*_args) -> None:
+            for item in tree.get_children():
+                tree.delete(item)
+            rows = filter_and_sort_collections(cached, query=query_var.get(), sort_by=sort_var.get(), descending=sort_var.get() != "name")
+            for idx, c in enumerate(rows):
+                tree.insert("", "end", iid=str(idx), values=(
+                    f"{c.name} [{c.target_id}]" if c.target_id else c.name,
+                    c.kind,
+                    c.image_count,
+                    f"{c.total_bytes / (1024 * 1024):.1f}",
+                    c.last_modified_str,
+                    c.status,
+                ))
+
+        def reload_async() -> None:
+            def worker() -> None:
+                found = scan_collections(root_dir)
+                def apply() -> None:
+                    cached.clear()
+                    cached.extend(found)
+                    render()
+                self.root.after(0, apply)
+            threading.Thread(target=worker, daemon=True).start()
+
+        def open_selected() -> None:
+            sel = tree.selection()
+            if not sel:
+                return
+            rows = filter_and_sort_collections(cached, query=query_var.get(), sort_by=sort_var.get(), descending=sort_var.get() != "name")
+            idx = int(sel[0])
+            if 0 <= idx < len(rows):
+                path = rows[idx].path
+                if hasattr(os, "startfile") and path.exists():
+                    os.startfile(str(path))
+
+        query_var.trace_add("write", render)
+        sort_var.trace_add("write", render)
+        btns = ttk.Frame(frame)
+        btns.pack(fill="x")
+        ttk.Button(btns, text="Обновить список", command=reload_async).pack(side="left")
+        ttk.Button(btns, text="Открыть папку", command=open_selected, style="Primary.TButton").pack(side="left", padx=6)
+        ttk.Button(btns, text="Закрыть", command=win.destroy).pack(side="right")
+        install_shortcuts(win, {}, close=win.destroy)
+        reload_async()
 
     def _build_job(self, repair: bool = False) -> JobSpec:
         try:
