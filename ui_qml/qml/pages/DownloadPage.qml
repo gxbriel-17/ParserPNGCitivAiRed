@@ -119,8 +119,6 @@ ColumnLayout {
             }
         }
 
-        QuickFilters { id: quickFilters; Layout.fillWidth: true }
-
         AppCard {
             visible: page.tagMode
             Layout.fillWidth: true
@@ -197,8 +195,9 @@ ColumnLayout {
             }
             Text {
                 Layout.fillWidth: true
-                text: "Известно тегов: " + controller.tagCatalogCount + ". Справочник неполный. Пополнение использует выбранные рейтинги."
+                text: controller.tagCatalogStatus + " · Неполный локальный справочник."
                 color: Theme.textSecondary
+                font.pixelSize: Theme.fontCaption
                 wrapMode: Text.Wrap
             }
             Text {
@@ -719,6 +718,7 @@ ColumnLayout {
             }
         }
 
+        QuickFilters { id: quickFilters; Layout.fillWidth: true }
 
     }
     }
@@ -734,6 +734,17 @@ ColumnLayout {
             text: page.tagMode ? "Скачать по тегам" : (controller.createZip ? "Начать загрузку и создать ZIP" : "Скачать галерею модели")
             enabled: page.canStartCurrent
             onClicked: page.startCurrentDownload()
+        }
+
+        Text {
+            text: page.tagMode
+                ? ("Режим: по тегам (" + (controller.globalTags.trim() || "теги не выбраны") + ")")
+                : (controller.urlValid ? "Режим: галерея модели" : "Режим: укажите ссылку на модель")
+            font.family: Theme.fontFamily
+            font.pixelSize: Theme.fontCaption
+            color: Theme.textSecondary
+            elide: Text.ElideRight
+            Layout.fillWidth: true
         }
 
         AppButton {

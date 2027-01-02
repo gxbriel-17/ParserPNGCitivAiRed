@@ -81,7 +81,7 @@ def fetch_tag_sample(cursor="", api_key="", pages=3, browsing_level=1):
     count = min(max(pages, 1), 3)
     for page in range(count):
         params = {"withTags": "true", "limit": 20, "sort": "Most Reactions",
-                  "period": "AllTime", "browsingLevel": browsing_level}
+                  "period": "AllTime"}
         if cursor:
             params["cursor"] = cursor
         headers = {"Accept": "application/json", "User-Agent": "ParserPNGCitivAiRed/1.0"}
