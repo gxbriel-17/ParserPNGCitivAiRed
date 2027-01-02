@@ -26,6 +26,7 @@ from typing import Optional, Tuple, List, Dict, Any, AsyncGenerator, Union
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
+from core.adaptive_cdn import AdaptiveCdnController
 from core.validator import validate_image_file, validate_video_file
 from core.api_rate_limiter import ApiRateLimiter, ApiRateLimitPaused
 from core.author_blocklist import AuthorBlocklist, parse_author_entries
@@ -301,6 +302,7 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--filter_tags", help="Filter by tag(s) in Mode 1 and Mode 4 (comma-separated). Only downloads images matching these tags.")
     parser.add_argument("--output_dir", default=DEFAULT_OUTPUT_DIR, help="Base directory for downloads.")
     parser.add_argument("--semaphore_limit", type=int, default=DEFAULT_SEMAPHORE_LIMIT, help="Max concurrent downloads/API calls.")
+    parser.add_argument("--auto_workers", action="store_true", help="Adaptively adjust CDN download concurrency (1-16).")
     parser.add_argument("--no_sort", action='store_true', help="Disable sorting images into model subfolders.")
     parser.add_argument("--max_path", type=int, default=DEFAULT_MAX_PATH_LENGTH, help="Approximate max length for file paths.")
     parser.add_argument("--retries", type=int, default=DEFAULT_RETRIES, help="Number of retries for failures.")
@@ -428,6 +430,10 @@ class CivitaiDownloader:
         # Repair is dominated by metadata pagination. Keep one shared API
         # request in flight and retain the limiter's 429 backoff/recovery.
         self.api_limiter = ApiRateLimiter(interval=0.4) if getattr(args, "repair_downloads", False) else ApiRateLimiter()
+        self.cdn_controller = AdaptiveCdnController(
+            auto_mode=bool(getattr(args, "auto_workers", False)),
+            initial_workers=self.semaphore_limit,
+        )
         self._completed_carousel_posts: set[str] = set()
         self._gallery_failed_image_ids: set[str] = set()
         self.author_blocklist = AuthorBlocklist(
@@ -3668,17 +3674,25 @@ class CivitaiDownloader:
             print(f"\nSETUP ERROR: {ve}")
             overall_success = False
         except Exception as e: # Catch unexpected errors during setup/dispatch
-             self.logger.critical(f"Critical error during run setup/dispatch: {e}", exc_info=True)
-             print(f"\n--- CRITICAL ERROR ---")
-             print(f"An unexpected error stopped the process: {e}")
-             print(f"Please check the log file for details: {log_file_path}")
-             print(f"----------------------")
+             self.logger.critical(f"Unexpected error during run setup/dispatch: {e}", exc_info=True)
              overall_success = False
              # Mark any remaining pending results as failed due to the critical error
              for key, data in self.run_results.items():
                  if data.get('status') == 'Pending':
                      data.update({'status':'Failed', 'reason':f'Run interrupted by critical error: {e}'})
         finally:
+             if getattr(self, "cdn_controller", None) is not None:
+                 snap = self.cdn_controller.snapshot()
+                 self.logger.info(
+                     "CDN diagnostics: mode=%s workers=%d success=%d errors=%d 429=%d retries=%d pauses=%d",
+                     "auto" if snap.auto_mode else "manual",
+                     snap.current_workers,
+                     snap.success_count,
+                     snap.error_count,
+                     snap.rate_limit_count,
+                     snap.retry_count,
+                     snap.pause_count,
+                 )
              # --- 5. Finalization ---
              self.logger.info("Run finalization steps...")
              mode_folder_map: Dict[str, str] = {
