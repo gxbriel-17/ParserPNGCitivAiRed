@@ -330,6 +330,7 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--verify_existing_posts", action="store_true", help="Check previously downloaded posts for missing frames.")
     parser.add_argument("--complete_existing_only", action="store_true", help="Verify existing posts without scanning for new primary images.")
     parser.add_argument("--repair_downloads", action="store_true", help="Repair indexed posts under output_dir without scanning model galleries.")
+    parser.add_argument("--repair_post_ids", help="Limit carousel repair to these comma-separated numeric post IDs.")
     parser.add_argument("--gui_progress", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--max_per_model", type=int, default=None, help="Maximum images per model during tag searches (default: unlimited).")
     parser.add_argument("--no_videos", action='store_true', help="Skip video files, download images only.")
@@ -350,6 +351,8 @@ def parse_arguments() -> argparse.Namespace:
         args.redownload = 2
         args.max_new_images = None
         args.max_images = None
+        if args.repair_post_ids and not all(x.strip().isdigit() for x in args.repair_post_ids.split(",")):
+            parser.error("--repair_post_ids must contain numeric post IDs.")
     elif args.mode is None and not sys.stdin.isatty():
         parser.error("--mode is required unless --repair_downloads is used.")
     if args.no_videos and args.videos_only:
@@ -2851,6 +2854,8 @@ class CivitaiDownloader:
                                 except (ValueError, TypeError):
                                     pass
                             pending = pending or bool(self._local_repair_image_ids(target) - indexed_ids)
+                            if getattr(self.args, "repair_post_ids", None):
+                                pending = False
                         finally:
                             store.close()
                     if not os.path.isfile(index) or pending:
@@ -2919,15 +2924,21 @@ class CivitaiDownloader:
         audit_finished = False
         cursor_blocked = False
         try:
-            await self._recover_incoming(staging, target_dir, store, context)
+            selected_ids = {x.strip() for x in (getattr(self.args, "repair_post_ids", "") or "").split(",") if x.strip()}
+            if not selected_ids:
+                await self._recover_incoming(staging, target_dir, store, context)
             groups = store.indexed_posts()
             local = {}
             for post_id, items in groups.items():
+                if selected_ids and str(post_id) not in selected_ids:
+                    continue
                 present = [item for item in items if self._find_existing_image_path(str(item["id"]), target_dir)]
                 if present:
                     local[post_id] = present
             self.logger.info("Checking %s locally indexed posts before gallery download.", len(local))
             scope = self._local_audit_scope(context)
+            if selected_ids:
+                scope += ":selected=" + ",".join(sorted(selected_ids))
             audit_scope = scope
             position = store.audit_position(scope)
             ordered = sorted(local.items(), key=lambda pair: pair[0])

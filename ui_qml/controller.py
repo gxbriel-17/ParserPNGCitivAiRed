@@ -41,6 +41,7 @@ from core.downloader_args import build_downloader_args
 from core.filter_profiles import valid_profile_name, validate_profile, validated_profiles
 from core.download_presets import load_presets, validate_preset
 from core.settings_store import load_settings, save_settings
+from core.runtime_paths import tracking_database
 from ui_qml.models import (
     AuthorBlacklistModel,
     BatchQueueModel,
@@ -53,6 +54,7 @@ APP_DIR = Path(__file__).resolve().parent.parent
 REPO_DIR = APP_DIR / "CivitAI_Image_grabber_upstream"
 DOWNLOADER = REPO_DIR / "civit_image_downloader.py"
 ZIPPER = APP_DIR / "zip_downloads.py"
+TRACKING_DATABASE = tracking_database(REPO_DIR, getattr(sys, "_parser_compiled", False))
 LEGACY_SETTINGS = APP_DIR / "civitai_gui_settings.json"
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".avif", ".gif"}
 
@@ -1085,7 +1087,7 @@ class AppController(QObject):
                 if not folder.is_dir():
                     raise OSError("Путь не является папкой")
                 batch_db = Path(path).expanduser().absolute() / ".batch-tracking.sqlite3"
-                database = batch_db if batch_db.is_file() else REPO_DIR / "tracking_database.sqlite"
+                database = batch_db if batch_db.is_file() else TRACKING_DATABASE
                 estimate = estimate_space(folder, primary, workers, zip_enabled, database)
                 def size(value):
                     return f"{value / (1024 ** 3):.2f} ГиБ" if value is not None else "неизвестно"
@@ -1686,7 +1688,7 @@ class AppController(QObject):
                 "-u", str(ZIPPER),
                 str(out_dir / subdir / folder_name),
                 str(out_dir / zip_name),
-                "--database", str(REPO_DIR / "tracking_database.sqlite"),
+                "--database", str(TRACKING_DATABASE),
                 "--target-type", "modelVersion" if job.version_id else "model",
                 "--target-id", job.version_id or job.model_id,
                 "--quality", "HD" if job.quality == "original" else "SD",
@@ -1766,7 +1768,7 @@ class AppController(QObject):
         self.logModel.append(f"Проверка: {root} · отчёт: {report}")
         args = ["-u", str(APP_DIR / "tools" / "audit_collection.py"), str(root),
                 "--report", str(report)]
-        tracking = REPO_DIR / "tracking_database.sqlite"
+        tracking = TRACKING_DATABASE
         if tracking.is_file():
             args += ["--tracking", str(tracking)]
         self._start_qprocess(sys.executable, args)
@@ -1801,6 +1803,46 @@ class AppController(QObject):
         except (OSError, ValueError, TypeError):
             return []
 
+    @Slot(result="QVariantList")
+    def auditPostCandidates(self):
+        if not self.auditReportAvailable:
+            return []
+        try:
+            report = json.loads(self._last_audit_report.read_text(encoding="utf-8"))
+            root = Path(report["root"]).resolve(strict=True)
+            candidates = []
+            for row in report.get("findings", []):
+                match = re.fullmatch(r"post (\d+), image (\d+)", str(row.get("detail", "")))
+                if row.get("kind") != "possibly_incomplete_post" or not match:
+                    continue
+                path = Path(row["path"]).resolve(strict=True)
+                if path.is_relative_to(root) and (path / ".gallery-recovery.sqlite3").is_file():
+                    item = {"path": str(path), "postId": match.group(1)}
+                    if item not in candidates:
+                        candidates.append(item)
+            return candidates
+        except (OSError, ValueError, TypeError, KeyError):
+            return []
+
+    @Slot(str, str)
+    def repairAuditPost(self, raw_path, post_id):
+        if self._running or {"path": raw_path, "postId": post_id} not in self.auditPostCandidates():
+            return
+        if QMessageBox.question(None, "Восстановление карусели",
+                                f"Проверить и докачать кадры поста {post_id}?\n{raw_path}",
+                                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return
+        self.saveSettings()
+        args = self._repair_args(raw_path)
+        if args is None:
+            return
+        args += ["--repair_post_ids", post_id]
+        self._reset_run_metrics("Восстановление карусели", "Проверка выбранного поста", False, 100.0)
+        self._run_mode = "repair"
+        self._current_run_meta = {"modelName": f"Пост {post_id}", "targetUrl": raw_path}
+        self._start_qprocess(sys.executable, args)
+
     @Slot(str)
     def quarantineAuditFile(self, raw):
         if raw not in self.auditQuarantineCandidates():
@@ -1832,22 +1874,34 @@ class AppController(QObject):
         except (OSError, ValueError, KeyError) as exc:
             self.toastRequested.emit(str(exc), "error")
 
+    def _repair_args(self, output_dir):
+        try:
+            job = self._build_job(override_url="https://civitai.com/models/1", override_output=output_dir)
+            shared = build_downloader_args(job, folder_name="repair")
+        except ValueError as exc:
+            self.toastRequested.emit(str(exc), "error")
+            return None
+        args = ["-u", str(DOWNLOADER), "--repair_downloads", "--output_dir", output_dir, "--gui_progress"]
+        valued = {"--semaphore_limit", "--browsing_levels", "--orientation", "--gender_filter",
+                  "--min_width", "--min_height", "--min_reactions", "--include_words",
+                  "--exclude_words", "--blocked_authors"}
+        flags = {"--strict_gender", "--require_meta", "--skip_prompt_blacklist", "--adaptive_workers"}
+        for index, value in enumerate(shared):
+            if value in valued:
+                args.extend(shared[index:index + 2])
+            elif value in flags:
+                args.append(value)
+        return args
+
     @Slot()
     def startCarouselRepair(self) -> None:
         if self._running:
             return
         self.saveSettings()
         out_dir = str(Path(self._output_dir.strip() or APP_DIR / "downloads").expanduser().resolve())
-        args = [
-            "-u", str(DOWNLOADER),
-            "--repair_downloads",
-            "--output_dir", out_dir,
-            "--semaphore_limit", str(self._workers),
-            "--gui_progress",
-            "--browsing_levels", ",".join(str(x) for x in sorted(self._browsing_levels)) or "1,2,4,8,16",
-        ]
-        if self._skip_author_blacklist and self.authorModel.blocked_authors():
-            args += ["--blocked_authors", ",".join(self.authorModel.blocked_authors())]
+        args = self._repair_args(out_dir)
+        if args is None:
+            return
         self._reset_run_metrics("Восстановление каруселей", "Сканирование локальной папки downloads", False, 100.0)
         self._run_mode = "repair"
         self._current_run_meta = {"modelName": "Восстановление каруселей", "targetUrl": out_dir, "recoveryStatus": "В процессе"}

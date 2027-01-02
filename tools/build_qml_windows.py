@@ -24,9 +24,8 @@ def build_nuitka(*, onefile: bool = False, output_dir: Path | None = None, allow
         "--include-qt-plugins=qml,platforms,styles,iconengines,imageformats",
         f"--include-data-dir={ROOT / 'ui_qml' / 'qml'}=ui_qml/qml",
         f"--include-data-files={ROOT / 'core' / 'civitai_image_tags.json'}=core/civitai_image_tags.json",
-        f"--include-data-dir={ROOT / 'CivitAI_Image_grabber_upstream'}=CivitAI_Image_grabber_upstream",
-        f"--include-data-files={ROOT / 'zip_downloads.py'}=zip_downloads.py",
-        f"--include-data-files={ROOT / 'core' / 'civitai_image_tags.json'}=core/civitai_image_tags.json",
+        *[f"--include-data-files={ROOT / 'CivitAI_Image_grabber_upstream' / name}=CivitAI_Image_grabber_upstream/{name}"
+          for name in ("prompt_blocklist.json", "author_blocklist.json")],
         f"--output-dir={out}",
         str(ROOT / "app_qml.py"),
     ]

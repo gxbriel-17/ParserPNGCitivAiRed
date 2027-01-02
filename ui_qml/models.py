@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -49,7 +50,9 @@ class LogListModel(QAbstractListModel):
     @staticmethod
     def classify(line: str) -> str:
         low = line.lower()
-        if any(k in low for k in ("ошибка", "error", "traceback", "failed")):
+        # Summary counters such as "errors=0" are informational.
+        if (re.search(r"(?:^|\s-\s)(?:error|critical|fatal|ошибка)(?:\s-\s|:|$)", low)
+                or "traceback (most recent call last)" in low):
             return "error"
         if any(k in low for k in ("пропущ", "skip", "blocked", "warning")):
             return "skip"

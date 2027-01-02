@@ -5,6 +5,9 @@ import os
 import sys
 from pathlib import Path
 
+if "__compiled__" in globals():
+    sys._parser_compiled = True
+
 from PySide6.QtCore import QUrl
 from PySide6.QtGui import QIcon
 from PySide6.QtQml import QQmlApplicationEngine
@@ -25,6 +28,12 @@ def dispatch_worker(argv):
     if len(argv) < 3 or argv[2] not in modules:
         raise SystemExit("Unknown worker")
     worker = argv[2]
+    if "__compiled__" in globals():
+        from core.runtime_paths import standalone_data_dir
+        data_dir = standalone_data_dir()
+        data_dir.mkdir(parents=True, exist_ok=True)
+        os.environ.setdefault("CIVITAI_LOG_FILE", str(data_dir / "downloader.log"))
+        os.environ.setdefault("CIVITAI_TRACKING_DATABASE", str(data_dir / "tracking_database.sqlite"))
     sys.argv = [argv[0], *argv[3:]]
     return importlib.import_module(modules[worker]).main()
 
@@ -58,6 +67,4 @@ def main() -> int:
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--worker":
         raise SystemExit(dispatch_worker(sys.argv))
-    if "__compiled__" in globals():
-        sys._parser_compiled = True
     raise SystemExit(main())

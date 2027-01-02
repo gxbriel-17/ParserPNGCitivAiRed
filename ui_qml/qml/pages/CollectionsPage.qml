@@ -29,6 +29,45 @@ ColumnLayout {
             enabled: controller.auditReportAvailable
             onClicked: { quarantineDialog.paths = controller.auditQuarantineCandidates(); quarantineDialog.open() }
         }
+        AppButton {
+            text: "Неполные карусели"
+            enabled: controller.auditReportAvailable
+            onClicked: { postDialog.posts = controller.auditPostCandidates(); postDialog.open() }
+        }
+    }
+
+    Dialog {
+        id: postDialog
+        property var posts: []
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: Math.min(650, parent.width - 32)
+        height: Math.min(420, parent.height - 32)
+        modal: true
+        title: "Неполные карусели"
+        standardButtons: Dialog.Close
+        contentItem: ListView {
+            clip: true
+            model: postDialog.posts
+            spacing: Theme.sp8
+            delegate: RowLayout {
+                required property var modelData
+                width: ListView.view.width
+                Text {
+                    Layout.fillWidth: true
+                    text: "Пост " + modelData.postId + " · " + modelData.path
+                    color: Theme.textPrimary
+                    elide: Text.ElideMiddle
+                }
+                AppButton {
+                    text: "Проверить и докачать"
+                    onClicked: {
+                        postDialog.close()
+                        controller.repairAuditPost(modelData.path, modelData.postId)
+                    }
+                }
+            }
+        }
     }
 
     Dialog {
