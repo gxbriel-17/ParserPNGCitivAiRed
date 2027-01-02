@@ -281,6 +281,8 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--restart_scan", action="store_true", help="Scan from the first gallery page while keeping downloaded files.")
     parser.add_argument("--mode", type=int, choices=[1, 2, 3, 4, 5], help="Download mode (required if not interactive).")
     parser.add_argument("--preview_filters", action="store_true", help="Evaluate a sample without downloading images.")
+    parser.add_argument("--preview_sample_size", type=int, choices=range(1, 101), default=50,
+                        metavar="1-100", help="Number of preview candidates.")
     parser.add_argument("--global_tag_ids", help="Numeric image-feed tag IDs, comma separated.")
     parser.add_argument("--global_tag_mode", choices=["and", "or"], default="and")
     parser.add_argument("--tags", help="Tag(s) for Mode 3 (comma-separated).")
@@ -443,7 +445,14 @@ class CivitaiDownloader:
         self.script_dir: str = os.path.dirname(os.path.abspath(__file__))
         self.db_path: str = os.environ.get("CIVITAI_TRACKING_DATABASE") or os.path.join(self.script_dir, DATABASE_FILENAME)
         self.db_conn: Optional[sqlite3.Connection] = None
-        self._init_db() 
+        if getattr(args, "preview_filters", False):
+            if os.path.isfile(self.db_path):
+                try:
+                    self.db_conn = sqlite3.connect(Path(self.db_path).resolve().as_uri() + "?mode=ro", uri=True)
+                except sqlite3.Error:
+                    self.logger.warning("Preview could not open tracking database read-only")
+        else:
+            self._init_db()
 
         # --- API and Resources ---
         self.base_url: str = BASE_API_URL
@@ -488,7 +497,9 @@ class CivitaiDownloader:
         self.deep_scan_stats: Dict[str, Dict[str, int]] = {}  # {username: {pass_name: new_images_count}}
 
         # --- Log Initialized Config ---
-        try: os.makedirs(self.output_dir, exist_ok=True)
+        try:
+            if not getattr(args, "preview_filters", False):
+                os.makedirs(self.output_dir, exist_ok=True)
         except OSError as e:
             self.logger.critical(f"Failed to create output directory '{self.output_dir}': {e}. Exiting.")
             print(f"CRITICAL ERROR: Cannot create output directory '{self.output_dir}'.")
@@ -565,6 +576,15 @@ class CivitaiDownloader:
                 self.logger.debug("Target tracking columns already exist, skipping migration")
         except sqlite3.Error as e:
             self.logger.warning(f"Database migration failed (non-critical): {e}")
+
+    def _report_cdn_stats(self):
+        if not getattr(getattr(self, "args", None), "gui_progress", False):
+            return
+        now = time.monotonic()
+        if now - getattr(self, "_last_cdn_stats", 0) < 1:
+            return
+        self._last_cdn_stats = now
+        _emit_gui_event("cdn-stats", **self.cdn_concurrency.snapshot())
 
     async def _get_client(self) -> httpx.AsyncClient:
         """Lazily creates and returns the shared httpx.AsyncClient instance."""
@@ -1644,6 +1664,7 @@ class CivitaiDownloader:
                         except (sqlite3.Error, ValueError, OSError) as error:
                             self.logger.warning("Content index update failed: %s", error)
                     await self.cdn_concurrency.success()
+                    self._report_cdn_stats()
                     self.logger.debug(f"Successfully downloaded: {final_image_path}")
                     return True, final_image_path, None
 
@@ -1663,6 +1684,7 @@ class CivitaiDownloader:
         except httpx.RequestError as e:
             if isinstance(e, RETRYABLE_EXCEPTIONS):
                 await self.cdn_concurrency.failure()
+                self._report_cdn_stats()
                 raise
             reason = f"Network error: {e.__class__.__name__}"
             self.logger.error(f"Network error DL {target_url} (final): {e}")
@@ -1672,6 +1694,7 @@ class CivitaiDownloader:
             if is_retryable_http_status(e):
                 from core.api_rate_limiter import response_retry_seconds
                 await self.cdn_concurrency.failure(response_retry_seconds(e.response))
+                self._report_cdn_stats()
                 raise
             reason = f"HTTP Error {e.response.status_code}"
             self.logger.error(f"HTTP error DL {target_url} (final): {e}")
@@ -3186,6 +3209,7 @@ class CivitaiDownloader:
         )
 
     async def _preview_gallery_filters(self, url, context, sample_size=50):
+        sample_size = min(100, max(1, getattr(self.args, "preview_sample_size", sample_size)))
         from collections import Counter
         counts = Counter()
         examined = passed = unknown = 0
@@ -3207,6 +3231,9 @@ class CivitaiDownloader:
                 if not meta or not str(meta.get("prompt") or "").strip():
                     unknown += 1
                 reason = self._filter_rejection_reason(item)
+                if not reason and self.allow_redownload == 2 and item.get("id"):
+                    if await self.check_if_image_downloaded(str(item["id"]), self.quality, context=context):
+                        reason = "Already tracked"
                 if reason:
                     counts[reason] += 1
                 else:
@@ -4729,7 +4756,7 @@ class CivitaiDownloader:
 # ===================
 # --- Entry Point ---
 # ===================
-if __name__ == "__main__":
+def main():
     cli_args = parse_arguments()
     configure_logging(cli_args.debug)
     # Set global retry counts from args before creating downloader.
@@ -4757,3 +4784,7 @@ if __name__ == "__main__":
             sys.exit(1)
     logger.info("Script finished.")
     print("\nDownload process complete.")
+
+
+if __name__ == "__main__":
+    main()

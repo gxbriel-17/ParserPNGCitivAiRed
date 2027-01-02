@@ -106,3 +106,25 @@ def audit_collection(root: Path, tracking: Path | None = None):
             finding("sqlite", tracking, exc)
     return {"root": str(root), "images": sum(map(len, files.values())),
             "counts": dict(Counter(f["kind"] for f in findings)), "findings": findings}
+
+
+def export_audit_report(report, destination, format="json"):
+    """Export a report outside the audited collection."""
+    import csv
+    destination = Path(destination).resolve()
+    if destination.is_relative_to(Path(report["root"]).resolve()):
+        raise ValueError("Отчёт должен находиться вне проверяемой коллекции.")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if format == "json":
+        destination.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    elif format == "csv":
+        def cell(value):
+            value = str(value)
+            return "'" + value if value.lstrip().startswith(("=", "+", "-", "@")) else value
+        with destination.open("w", encoding="utf-8-sig", newline="") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(("kind", "path", "detail"))
+            writer.writerows([cell(row.get(key, "")) for key in ("kind", "path", "detail")]
+                             for row in report.get("findings", []))
+    else:
+        raise ValueError("Неизвестный формат отчёта.")

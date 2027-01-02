@@ -14,6 +14,21 @@ from PySide6.QtWidgets import QApplication
 from ui_qml.controller import AppController
 
 
+def dispatch_worker(argv):
+    """Run a packaged worker in a separate process of the same executable."""
+    import importlib
+    modules = {
+        "download": "CivitAI_Image_grabber_upstream.civit_image_downloader",
+        "zip": "zip_downloads",
+        "audit": "tools.audit_collection",
+    }
+    if len(argv) < 3 or argv[2] not in modules:
+        raise SystemExit("Unknown worker")
+    worker = argv[2]
+    sys.argv = [argv[0], *argv[3:]]
+    return importlib.import_module(modules[worker]).main()
+
+
 def create_engine(controller: AppController | None = None) -> tuple[QQmlApplicationEngine, AppController]:
     QQuickStyle.setStyle("Basic")
     ctrl = controller or AppController()
@@ -41,4 +56,8 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--worker":
+        raise SystemExit(dispatch_worker(sys.argv))
+    if "__compiled__" in globals():
+        sys._parser_compiled = True
     raise SystemExit(main())

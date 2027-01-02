@@ -19,6 +19,52 @@ ColumnLayout {
         AppButton { text: "Обновить список"; onClicked: controller.refreshCollections() }
     }
 
+    RowLayout {
+        Layout.fillWidth: true
+        Text { text: "Последний аудит"; color: Theme.textSecondary }
+        AppButton { text: "Экспорт JSON"; enabled: controller.auditReportAvailable; onClicked: controller.exportAuditReport("json") }
+        AppButton { text: "Экспорт CSV"; enabled: controller.auditReportAvailable; onClicked: controller.exportAuditReport("csv") }
+        AppButton {
+            text: "Повреждённые файлы"
+            enabled: controller.auditReportAvailable
+            onClicked: { quarantineDialog.paths = controller.auditQuarantineCandidates(); quarantineDialog.open() }
+        }
+    }
+
+    Dialog {
+        id: quarantineDialog
+        property var paths: []
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: Math.min(650, parent.width - 32)
+        height: Math.min(420, parent.height - 32)
+        modal: true
+        title: "Повреждённые файлы"
+        standardButtons: Dialog.Close
+        contentItem: ListView {
+            clip: true
+            model: quarantineDialog.paths
+            spacing: Theme.sp8
+            delegate: RowLayout {
+                required property string modelData
+                width: ListView.view.width
+                Text {
+                    Layout.fillWidth: true
+                    text: modelData
+                    color: Theme.textPrimary
+                    elide: Text.ElideMiddle
+                }
+                AppButton {
+                    text: "В карантин"
+                    onClicked: {
+                        controller.quarantineAuditFile(modelData)
+                        quarantineDialog.paths = controller.auditQuarantineCandidates()
+                    }
+                }
+            }
+        }
+    }
+
     ListView {
         id: list
         Layout.fillWidth: true

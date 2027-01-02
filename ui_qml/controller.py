@@ -9,7 +9,6 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.request
 import weakref
 from datetime import datetime
 from pathlib import Path
@@ -24,7 +23,7 @@ from PySide6.QtCore import (
     Slot,
 )
 from PySide6.QtGui import QGuiApplication
-from PySide6.QtWidgets import QFileDialog
+from PySide6.QtWidgets import QFileDialog, QMessageBox
 
 from core.batch_download import (
     batch_folder,
@@ -41,7 +40,6 @@ from core.contracts import FilterPolicy, JobSpec
 from core.downloader_args import build_downloader_args
 from core.filter_profiles import valid_profile_name, validate_profile, validated_profiles
 from core.download_presets import load_presets, validate_preset
-from core.http_security import CivitaiApiRedirectHandler
 from core.settings_store import load_settings, save_settings
 from ui_qml.models import (
     AuthorBlacklistModel,
@@ -103,6 +101,8 @@ class AppController(QObject):
         self._tag_catalog = load_catalog(self._tag_catalog_path)
         self._tag_catalog_busy = False
         self.tagCatalogReady.connect(self._on_tag_catalog_ready)
+        self._cdn_stats = {}
+        self._last_audit_report = None
         self._collections = []
         self._collections_generation = 0
         self.collectionsReady.connect(self._on_collections_ready)
@@ -152,7 +152,18 @@ class AppController(QObject):
         self._image_limit = str(self._settings.get("image_limit", "0"))
         self._sort = str(self._settings.get("sort", "Most Reactions"))
         self._period = str(self._settings.get("period", "AllTime"))
+        self._preview_sample_size = 50
         self._global_tags = str(self._settings.get("global_tags", ""))
+        raw_queries = self._settings.get("global_tag_queries", {})
+        self._tag_queries = {}
+        if isinstance(raw_queries, dict):
+            from core.tag_search import tag_ids
+            for name, query in list(raw_queries.items())[:50]:
+                try:
+                    if valid_profile_name(name) and query.get("mode") in ("and", "or"):
+                        self._tag_queries[name] = {"ids": ", ".join(tag_ids(query["ids"])), "mode": query["mode"]}
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    pass
         self._global_tag_mode = str(self._settings.get("global_tag_mode", "and"))
         if self._global_tag_mode not in ("and", "or"):
             self._global_tag_mode = "and"
@@ -160,6 +171,8 @@ class AppController(QObject):
             str(self._settings.get("version_distribution", "combined")),
             "Общая галерея",
         )
+        self._batch_version_distribution = VERSION_DIST_LABELS.get(
+            str(self._settings.get("batch_version_distribution", "combined")), "Общая галерея")
         self._base_models = str(self._settings.get("base_models", ""))
         self._username = str(self._settings.get("username", ""))
         self._tag_ids = str(self._settings.get("tag_ids", ""))
@@ -491,6 +504,16 @@ class AppController(QObject):
     def globalTagMode(self, value):
         if value in ("and", "or") and self._global_tag_mode != value:
             self._global_tag_mode = value
+            self.settingsChanged.emit()
+
+    @Property(str, notify=settingsChanged)
+    def batchVersionDistribution(self):
+        return self._batch_version_distribution
+
+    @batchVersionDistribution.setter
+    def batchVersionDistribution(self, value):
+        if value in VERSION_DIST_VALUES and value != self._batch_version_distribution:
+            self._batch_version_distribution = value
             self.settingsChanged.emit()
 
     @Property(str, notify=settingsChanged)
@@ -1135,18 +1158,8 @@ class AppController(QObject):
     @staticmethod
     def _fetch_title_worker(self_ref: weakref.ref[AppController], seq: int, model_id: str, version_id: str | None, api_key: str) -> None:
         try:
-            headers = {"User-Agent": "Civitai-Gallery-Downloader/1.0"}
-            if api_key:
-                headers["Authorization"] = f"Bearer {api_key}"
-            req = urllib.request.Request(f"https://civitai.com/api/v1/models/{model_id}", headers=headers)
-            with urllib.request.build_opener(CivitaiApiRedirectHandler()).open(req, timeout=8) as resp:
-                model = json.loads(resp.read().decode("utf-8"))
-            title = str(model.get("name") or "").strip()
-            if version_id:
-                for ver in model.get("modelVersions", []):
-                    if str(ver.get("id")) == str(version_id):
-                        title = str(ver.get("name") or title).strip()
-                        break
+            from core.model_title import fetch_civitai_folder_title
+            title = fetch_civitai_folder_title(model_id, version_id, api_key)
             target = self_ref()
             if target is not None and title and seq == target._lookup_seq:
                 target.modelTitleFetched.emit(f"{model_id}:{version_id or ''}", title)
@@ -1191,7 +1204,9 @@ class AppController(QObject):
             "sort": self._sort,
             "period": self._period,
             "version_distribution": VERSION_DIST_VALUES.get(self._version_distribution, "combined"),
+            "batch_version_distribution": VERSION_DIST_VALUES.get(self._batch_version_distribution, "combined"),
             "global_tags": self._global_tags,
+            "global_tag_queries": self._tag_queries,
             "global_tag_mode": self._global_tag_mode,
             "verify_existing_posts": self._verify_existing_posts,
             "base_models": self._base_models.strip(),
@@ -1382,6 +1397,14 @@ class AppController(QObject):
     # ---- QProcess runner ----
     def _start_qprocess(self, program: str, args: list[str], *, env_extra: dict[str, str] | None = None) -> None:
         self._filter_summary_received = False
+        if getattr(sys, "_parser_compiled", False):
+            worker_args = list(args)
+            if worker_args and worker_args[0] == "-u":
+                worker_args.pop(0)
+            workers = {str(DOWNLOADER): "download", str(ZIPPER): "zip",
+                       str(APP_DIR / "tools" / "audit_collection.py"): "audit"}
+            if worker_args and worker_args[0] in workers:
+                args = ["--worker", workers[worker_args[0]], *worker_args[1:]]
         proc = QProcess(self)
         proc.setWorkingDirectory(str(REPO_DIR))
         proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
@@ -1406,10 +1429,68 @@ class AppController(QObject):
     def tagCatalogBusy(self):
         return self._tag_catalog_busy
 
+    @Property("QVariantList", notify=settingsChanged)
+    def tagQueryNames(self):
+        return sorted(self._tag_queries, key=str.casefold)
+
+    @Slot(str)
+    def saveTagQuery(self, name):
+        from core.tag_search import tag_ids
+        name = name.strip()
+        try:
+            if not valid_profile_name(name) or (name not in self._tag_queries and len(self._tag_queries) >= 50):
+                raise ValueError("Некорректное имя запроса или достигнут лимит.")
+            ids = tag_ids(self._global_tags)
+            self._tag_queries[name] = {"ids": ", ".join(ids), "mode": self._global_tag_mode}
+            self.settingsChanged.emit()
+            self.saveSettings()
+        except ValueError as exc:
+            self.toastRequested.emit(str(exc), "error")
+
+    @Slot(str)
+    def applyTagQuery(self, name):
+        query = self._tag_queries.get(name)
+        if query:
+            self.globalTags = query["ids"]
+            self.globalTagMode = query["mode"]
+
+    @Slot(str)
+    def removeTagQuery(self, name):
+        if self._tag_queries.pop(name, None):
+            self.settingsChanged.emit()
+            self.saveSettings()
+
+    @Property(str, notify=runStateChanged)
+    def cdnStatus(self):
+        stats = self._cdn_stats
+        if not stats:
+            return ""
+        return (f"CDN · потоков {stats.get('workers', 0)} · ошибок сети {stats.get('failures', 0)}"
+                + (f" · пауза {stats['pause_seconds']} с" if stats.get("pause_seconds") else ""))
+
+    @Property(int, notify=tagCatalogChanged)
+    def tagCatalogCount(self):
+        return len(self._tag_catalog)
+
+    @Slot(str, result=str)
+    def addImageTagText(self, text):
+        from core.tag_catalog import resolve_tag_text
+        from core.tag_search import tag_ids
+        found, unresolved = resolve_tag_text(self._tag_catalog, text)
+        if unresolved:
+            return "Неоднозначные или неизвестные теги: " + ", ".join(unresolved)
+        try:
+            existing = tag_ids(self._global_tags) if self._global_tags.strip() else []
+        except ValueError:
+            return "Исправьте список ID."
+        if found:
+            self.globalTags = ", ".join(dict.fromkeys(existing + found))
+        return ""
+
     @Slot(str, result="QVariantList")
     def findImageTags(self, query):
         from core.tag_catalog import search_catalog
-        return search_catalog(self._tag_catalog, query)
+        return search_catalog(self._tag_catalog, query.split("#")[-1].strip())
 
     @Property("QVariantList", notify=settingsChanged)
     def selectedImageTags(self):
@@ -1447,14 +1528,16 @@ class AppController(QObject):
         if self._tag_catalog_busy:
             return
         from core.tag_catalog import load_cursor, fetch_tag_sample
-        cursor = load_cursor(self._tag_catalog_path)
+        level = sum(self._browsing_levels) or 1
+        cursor = load_cursor(self._tag_catalog_path, level)
+        self._tag_catalog_level = level
         key = self._api_key.strip()
         self._tag_catalog_busy = True
         self.tagCatalogChanged.emit()
 
         def worker():
             try:
-                result = fetch_tag_sample(cursor, key)
+                result = fetch_tag_sample(cursor, key, browsing_level=level)
             except Exception:
                 result = ({}, cursor, "Не удалось обновить справочник тегов.")
             self.tagCatalogReady.emit(result)
@@ -1468,7 +1551,7 @@ class AppController(QObject):
         self._tag_catalog_busy = False
         self._tag_catalog.update(found)
         try:
-            save_catalog(self._tag_catalog_path, self._tag_catalog, cursor)
+            save_catalog(self._tag_catalog_path, self._tag_catalog, cursor, getattr(self, "_tag_catalog_level", 1))
         except OSError:
             error = "Не удалось сохранить справочник на диск."
         self.tagCatalogChanged.emit()
@@ -1508,6 +1591,17 @@ class AppController(QObject):
         self._current_run_meta = {"modelName": "Теги " + ", ".join(ids), "targetUrl": "", "recoveryStatus": "Поиск по тегам"}
         self._start_qprocess(sys.executable, ["-u", str(DOWNLOADER), *args])
 
+    @Property(int, notify=settingsChanged)
+    def previewSampleSize(self):
+        return self._preview_sample_size
+
+    @previewSampleSize.setter
+    def previewSampleSize(self, value):
+        value = min(100, max(1, int(value)))
+        if value != self._preview_sample_size:
+            self._preview_sample_size = value
+            self.settingsChanged.emit()
+
     @Slot()
     def previewFilters(self):
         if self._running:
@@ -1517,7 +1611,7 @@ class AppController(QObject):
             args = build_downloader_args(job, folder_name=self._folder_name_for_job(job))
             # Preview the whole model regardless of the selected version strategy.
             args = [arg for arg in args if arg not in ("--balanced_versions", "--newest_versions")]
-            args.append("--preview_filters")
+            args += ["--preview_filters", "--preview_sample_size", str(self._preview_sample_size)]
             if job.filter_policy.skip_prompt_blacklist:
                 flat_path = self._settings_path.parent / "prompt_blocklist_active.json"
                 self.promptModel._persist()
@@ -1653,6 +1747,7 @@ class AppController(QObject):
             self.toastRequested.emit("Папка коллекции не найдена.", "error")
             return
         report = self._settings_path.parent / "audit-reports" / (datetime.now().strftime("%Y%m%d-%H%M%S-%f") + ".json")
+        self._last_audit_report = report
         self._pending_zip_args = None
         self._reset_run_metrics("Аудит коллекции", "Проверка без изменения файлов", False, 100.0)
         self._run_mode = "audit"
@@ -1665,6 +1760,67 @@ class AppController(QObject):
             args += ["--tracking", str(tracking)]
         self._start_qprocess(sys.executable, args)
 
+    @Property(bool, notify=runStateChanged)
+    def auditReportAvailable(self):
+        return bool(self._last_audit_report and self._last_audit_report.is_file() and not self._running)
+
+    @Slot(str)
+    def exportAuditReport(self, format):
+        if not self.auditReportAvailable or format not in ("json", "csv"):
+            return
+        from core.collection_audit import export_audit_report
+        path, _ = QFileDialog.getSaveFileName(None, "Экспорт аудита", f"audit.{format}", f"*.{format}")
+        if not path:
+            return
+        try:
+            report = json.loads(self._last_audit_report.read_text(encoding="utf-8"))
+            export_audit_report(report, path, format)
+            self.toastRequested.emit("Отчёт сохранён.", "success")
+        except (OSError, ValueError, TypeError) as exc:
+            self.toastRequested.emit(str(exc), "error")
+
+    @Slot(result="QVariantList")
+    def auditQuarantineCandidates(self):
+        if not self.auditReportAvailable:
+            return []
+        try:
+            report = json.loads(self._last_audit_report.read_text(encoding="utf-8"))
+            return [row["path"] for row in report.get("findings", [])
+                    if row.get("kind") == "corrupt" and isinstance(row.get("path"), str)]
+        except (OSError, ValueError, TypeError):
+            return []
+
+    @Slot(str)
+    def quarantineAuditFile(self, raw):
+        if raw not in self.auditQuarantineCandidates():
+            return
+        from core.validator import validate_image_file
+        import uuid
+        try:
+            report = json.loads(self._last_audit_report.read_text(encoding="utf-8"))
+            root = Path(report["root"]).resolve(strict=True)
+            original = Path(raw)
+            if original.is_symlink():
+                raise ValueError("Ссылки нельзя перемещать.")
+            path = original.resolve(strict=True)
+            path.relative_to(root)
+            if not path.is_file() or validate_image_file(path)[0]:
+                raise ValueError("Файл отсутствует или больше не повреждён.")
+            if QMessageBox.question(None, "Карантин", f"Переместить повреждённый файл в карантин?\n{path}",
+                                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                    QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                return
+            quarantine = root / ".quarantine"
+            if quarantine.is_symlink():
+                raise ValueError("Недопустимая папка карантина.")
+            quarantine.mkdir(exist_ok=True)
+            destination = quarantine / (uuid.uuid4().hex + "-" + path.name)
+            path.rename(destination)
+            self.logModel.append(f"Карантин: {path} → {destination}")
+            self.toastRequested.emit("Файл перемещён в карантин.", "success")
+        except (OSError, ValueError, KeyError) as exc:
+            self.toastRequested.emit(str(exc), "error")
+
     @Slot()
     def startCarouselRepair(self) -> None:
         if self._running:
@@ -1673,7 +1829,7 @@ class AppController(QObject):
         out_dir = str(Path(self._output_dir.strip() or APP_DIR / "downloads").expanduser().resolve())
         args = [
             "-u", str(DOWNLOADER),
-            "--mode", "2", "--repair_carousels",
+            "--repair_downloads",
             "--output_dir", out_dir,
             "--semaphore_limit", str(self._workers),
             "--gui_progress",
@@ -1732,7 +1888,9 @@ class AppController(QObject):
             row = self._batch_indices[self._batch_pos]
             item = self.batchModel.items()[row]
             try:
-                job = self._build_job(override_url=item.url, override_output=str(self._batch_dest))
+                from dataclasses import replace
+                job = replace(self._build_job(override_url=item.url, override_output=str(self._batch_dest)),
+                              version_distribution=VERSION_DIST_VALUES.get(self._batch_version_distribution, "combined"))
             except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
                 self.batchModel.update_row(row, status="failed", error_text=str(exc))
                 self._error_count += 1
@@ -1809,6 +1967,7 @@ class AppController(QObject):
     def _reset_run_metrics(self, op: str, status: str, determinate: bool, max_val: float) -> None:
         self._filter_stats = {"blacklist": {}, "gender": {}, "unknown": 0, "mixed": 0, "empty": 0, "other": 0}
         self._filter_summary_received = False
+        self._cdn_stats = {}
         self._running = True
         self._cancel_requested = False
         self._current_operation = op
@@ -1892,6 +2051,10 @@ class AppController(QObject):
                 kind = "Докачан кадр" if event.get("carousel_extra") else "Скачано"
                 post = f" · пост {event['post_id']}" if event.get("post_id") is not None else ""
                 self.logModel.append(f"{stamp} · {kind} {event.get('image_id', '?')}{post} · {event.get('path', '')}")
+                return
+            if etype == "cdn-stats":
+                self._cdn_stats = event
+                self.runStateChanged.emit()
                 return
             if etype == "filter-preview":
                 reasons = ", ".join(f"{key}: {value}" for key, value in event.get("rejected", {}).items()) or "нет"
