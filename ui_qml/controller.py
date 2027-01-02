@@ -1038,17 +1038,32 @@ class AppController(QObject):
         self._storage_revision += 1
         self.storageChanged.emit()
         ref = weakref.ref(self)
+        try:
+            primary = max(0, int(self._image_limit or "0"))
+        except (TypeError, ValueError):
+            primary = 0
+        workers, zip_enabled = self._workers, self._create_zip
 
         def worker():
             try:
+                import sqlite3
+                from core.disk_budget import estimate_space
                 folder = Path(path).expanduser().absolute()
                 while not folder.exists() and folder.parent != folder:
                     folder = folder.parent
                 if not folder.is_dir():
                     raise OSError("Путь не является папкой")
-                free = shutil.disk_usage(folder).free / (1024 ** 3)
-                message = f"Свободно {free:.1f} ГиБ"
-            except (OSError, ValueError) as exc:
+                batch_db = Path(path).expanduser().absolute() / ".batch-tracking.sqlite3"
+                database = batch_db if batch_db.is_file() else REPO_DIR / "tracking_database.sqlite"
+                estimate = estimate_space(folder, primary, workers, zip_enabled, database)
+                def size(value):
+                    return f"{value / (1024 ** 3):.2f} ГиБ" if value is not None else "неизвестно"
+                message = (f"Свободно {size(estimate['free'])} · Основные {size(estimate['primary'])} · "
+                           f"Временные {size(estimate['temporary'])} · Карусели неизвестны")
+                if zip_enabled:
+                    message += f" · ZIP {size(estimate['zip'])}"
+                message += f" · По {estimate['sample']} файлам"
+            except (OSError, ValueError, sqlite3.Error) as exc:
                 message = f"Не удалось проверить место: {exc}"
             target = ref()
             if target is not None:
