@@ -34,6 +34,7 @@ from core.batch_download import (
     quarantine_corrupt_manifest,
     save_manifest,
 )
+from core.batch_queue_store import load_batch_queue, save_batch_queue
 from core.civitai_url import parse_civitai_model_url
 from core.contracts import FilterPolicy, JobSpec
 from core.downloader_args import build_downloader_args
@@ -76,6 +77,7 @@ def _format_eta(seconds: float) -> str:
 
 
 class AppController(QObject):
+    batchStorageChanged = Signal()
     settingsChanged = Signal()
     urlStateChanged = Signal()
     modelTitleFetched = Signal(str, str)  # key, title
@@ -92,6 +94,16 @@ class AppController(QObject):
         cfg_dir = self._settings_path.parent
         self._log_model = LogListModel(self)
         self._batch_model = BatchQueueModel(self)
+        self._batch_queue_path = cfg_dir / "batch_queue.json"
+        self._batch_storage_error = ""
+        self._batch_storage_writable = True
+        try:
+            self._batch_model.restore(load_batch_queue(self._batch_queue_path))
+        except (OSError, ValueError, UnicodeError) as exc:
+            self._batch_storage_writable = False
+            self._batch_storage_error = f"Не удалось прочитать очередь: {exc}"
+            self._log_model.append(self._batch_storage_error)
+        self._batch_model.queueChanged.connect(self._save_batch_queue)
         self._prompt_model = PromptCategoryModel(
             cfg_dir / "prompt_blocklist_categories.json",
             cfg_dir / "prompt_blocklist_active.json",
@@ -208,6 +220,26 @@ class AppController(QObject):
     @Slot()
     def _schedule_autosave(self) -> None:
         self._autosave_timer.start()
+
+    @Property(str, notify=batchStorageChanged)
+    def batchStorageStatus(self) -> str:
+        return self._batch_storage_error or "Список сохраняется автоматически"
+
+    @Slot()
+    def _save_batch_queue(self) -> None:
+        if not self._batch_storage_writable:
+            return
+        try:
+            rows = [{"url": item.url, "title": item.title, "status": item.status,
+                     "files_count": item.files_count} for item in self._batch_model.items()]
+            save_batch_queue(self._batch_queue_path, rows)
+            if self._batch_storage_error:
+                self._batch_storage_error = ""
+                self.batchStorageChanged.emit()
+        except (OSError, ValueError, UnicodeError) as exc:
+            self._batch_storage_error = f"Не удалось сохранить очередь: {exc}"
+            self._log_model.append(self._batch_storage_error)
+            self.batchStorageChanged.emit()
 
     # ---- Properties ----
     @Property(QObject, constant=True)

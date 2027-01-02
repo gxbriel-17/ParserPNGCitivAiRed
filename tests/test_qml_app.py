@@ -130,6 +130,34 @@ def test_url_validation_and_blacklists_and_batch_queue(tmp_path: Path, qapp):
     assert res2 == {"added": 0, "duplicates": 1}
 
 
+def test_batch_queue_survives_restart_and_edits(tmp_path: Path, qapp):
+    settings = tmp_path / "settings.json"
+    first = AppController(settings_path=settings)
+    first.batchModel.addUrls(
+        "https://civitai.red/models/100 https://civitai.com/models/200?modelVersionId=3"
+    )
+    first.batchModel.update_row(0, status="running", files_count=2)
+    first.batchModel.update_row(1, status="done", files_count=8, title="Example")
+    restored = AppController(settings_path=settings)
+    rows = restored.batchModel.items()
+    assert [(r.status, r.files_count) for r in rows] == [("pending", 2), ("done", 8)]
+    assert rows[1].title == "Example"
+    assert restored.batchModel.addUrls("https://civitai.com/models/100")["duplicates"] == 1
+    restored.batchModel.removeAt(0)
+    assert len(AppController(settings_path=settings).batchModel.items()) == 1
+    restored.batchModel.clear()
+    assert AppController(settings_path=settings).batchModel.items() == []
+
+
+def test_corrupt_batch_queue_is_preserved(tmp_path: Path, qapp):
+    queue = tmp_path / "batch_queue.json"
+    queue.write_text("{broken", encoding="utf-8")
+    ctrl = AppController(settings_path=tmp_path / "settings.json")
+    assert "Не удалось прочитать" in ctrl.batchStorageStatus
+    ctrl.batchModel.addUrls("https://civitai.com/models/123")
+    assert queue.read_text(encoding="utf-8") == "{broken"
+
+
 def test_qprocess_stdout_progress_and_stop(tmp_path: Path, qapp, qtbot):
     ctrl = AppController(settings_path=tmp_path / "settings.json")
     ctrl._reset_run_metrics("Test", "Running", True, 10.0)

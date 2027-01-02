@@ -127,6 +127,7 @@ class BatchQueueModel(QAbstractListModel):
     ErrorTextRole = Qt.ItemDataRole.UserRole + 7
 
     countChanged = Signal()
+    queueChanged = Signal()
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -169,6 +170,12 @@ class BatchQueueModel(QAbstractListModel):
     def items(self) -> list[BatchItem]:
         return list(self._items)
 
+    def restore(self, rows: list[dict]) -> None:
+        self.beginResetModel()
+        self._items = [BatchItem(**row) for row in rows]
+        self.endResetModel()
+        self.countChanged.emit()
+
     @Slot(str, result="QVariantMap")
     def addUrls(self, raw_text: str) -> dict:
         parsed = parse_urls(raw_text)
@@ -190,6 +197,7 @@ class BatchQueueModel(QAbstractListModel):
             self._items.extend(to_insert)
             self.endInsertRows()
             self.countChanged.emit()
+            self.queueChanged.emit()
         return {"added": added, "duplicates": duplicates}
 
     @Slot(int)
@@ -199,6 +207,7 @@ class BatchQueueModel(QAbstractListModel):
             self._items.pop(index)
             self.endRemoveRows()
             self.countChanged.emit()
+            self.queueChanged.emit()
 
     @Slot()
     def clear(self) -> None:
@@ -206,6 +215,7 @@ class BatchQueueModel(QAbstractListModel):
         self._items.clear()
         self.endResetModel()
         self.countChanged.emit()
+        self.queueChanged.emit()
 
     def update_row(self, index: int, *, status: str | None = None, files_count: int | None = None, error_text: str | None = None, title: str | None = None) -> None:
         if not (0 <= index < len(self._items)):
@@ -221,6 +231,7 @@ class BatchQueueModel(QAbstractListModel):
             item.title = title
         idx = self.index(index, 0)
         self.dataChanged.emit(idx, idx)
+        self.queueChanged.emit()
 
 
 class PromptCategoryModel(QAbstractListModel):

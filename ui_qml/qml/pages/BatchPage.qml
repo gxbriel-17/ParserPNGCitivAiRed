@@ -156,6 +156,12 @@ ScrollView {
                 title: "Шаг 2 · Очередь загрузки (" + queueList.count + ")"
             }
             Item { Layout.fillWidth: true }
+            Text {
+                text: controller.batchStorageStatus
+                color: controller.batchStorageStatus.startsWith("Список") ? Theme.textSecondary : Theme.danger
+                font.family: Theme.fontFamily
+                font.pixelSize: Theme.fontCaption
+            }
             AppButton {
                 text: "Повторить ошибки"
                 enabled: !controller.running && queueList.count > 0
