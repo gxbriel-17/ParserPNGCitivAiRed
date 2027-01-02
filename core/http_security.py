@@ -43,3 +43,16 @@ class CivitaiApiRedirectHandler(HTTPRedirectHandler):
         ):
             raise HTTPError(newurl, code, "Rejected untrusted Civitai API redirect", headers, fp)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def trusted_cdn_redirect(raw: str) -> bool:
+    """Allow Civitai media hosts and the public blob storage redirect target."""
+    if trusted_url(raw, "cdn"):
+        return True
+    try:
+        url = urlparse(raw)
+        return (url.scheme == "https" and url.hostname == "blobs-b2.civitai.com"
+                and url.port in (None, 443) and "@" not in url.netloc
+                and url.path.startswith("/file/blobs-managed-public/"))
+    except (ValueError, TypeError):
+        return False

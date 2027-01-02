@@ -31,6 +31,7 @@ from core.validator import validate_image_file, validate_video_file
 from core.disk_budget import DiskBudget, DiskSpaceError, MAX_IMAGE_BYTES, MAX_VIDEO_BYTES, is_disk_full
 from core import content_index
 from core.http_security import trusted_url
+from core.cdn_http import stream_civitai_media, UnsafeCdnRedirect
 from core.gallery_policy import item_matches_gallery_scope
 from core.api_rate_limiter import ApiRateLimiter, ApiRateLimitPaused
 from core.author_blocklist import AuthorBlocklist, parse_author_entries
@@ -1515,7 +1516,7 @@ class CivitaiDownloader:
                 if getattr(self, "_disk_write_error", None):
                     return False, None, self._disk_write_error
                 client = await self._get_client()
-                async with client.stream("GET", target_url) as response:
+                async with stream_civitai_media(client, target_url) as response:
                     if 400 <= response.status_code < 500 and response.status_code not in RETRYABLE_STATUS_CODES:
                         return False, None, f"HTTP Client Error {response.status_code} {response.reason_phrase}" # Not retryable
                     response.raise_for_status() # Raises for >=400. Retry logic catches 5xx.
@@ -1645,6 +1646,10 @@ class CivitaiDownloader:
                     return True, final_image_path, None
 
         # Exception Handling (Final/Non-Retryable)
+        except UnsafeCdnRedirect as e:
+            self.logger.warning("CDN redirect rejected: %s", e)
+            return False, None, str(e)
+
         except InvalidDownloadedImage:
             raise
 
