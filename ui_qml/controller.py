@@ -215,6 +215,7 @@ class AppController(QObject):
         self._batch_dest: Path | None = None
         self._batch_manifest: dict | None = None
         self._batch_indices: list[int] = []
+        self._batch_updating = False
         self._batch_pos = 0
         self._batch_job: JobSpec | None = None
         self._batch_active_row = -1
@@ -1298,7 +1299,14 @@ class AppController(QObject):
         self._start_qprocess(sys.executable, ["-u", str(DOWNLOADER), *args])
 
     @Slot()
+    def startCollectionUpdate(self):
+        self._start_download(updating=True)
+
+    @Slot()
     def startDownload(self) -> None:
+        self._start_download(updating=False)
+
+    def _start_download(self, *, updating=False):
         if self._running:
             return
         try:
@@ -1308,7 +1316,18 @@ class AppController(QObject):
             return
         self.saveSettings()
         folder_name = self._folder_name_for_job(job)
+        if updating:
+            from core.batch_download import batch_folder
+            folder = batch_folder(Path(job.output_dir), job.model_id, job.version_id)
+            if not folder.is_dir():
+                self.toastRequested.emit("Коллекция не найдена в выбранной папке.", "warning")
+                return
+            folder_name = folder.name
         args = ["-u", str(DOWNLOADER), *build_downloader_args(job, folder_name=folder_name)]
+        if updating:
+            args = [a for a in args if a not in ("--restart_scan", "--verify_existing_posts")]
+            args[args.index("--redownload") + 1] = "2"
+            args.append("--restart_scan")
         if job.filter_policy.skip_prompt_blacklist:
             flat_path = self._settings_path.parent / "prompt_blocklist_active.json"
             self.promptModel._persist()
@@ -1321,7 +1340,7 @@ class AppController(QObject):
             "targetUrl": job.source_url,
             "recoveryStatus": "Проверяется" if job.verify_existing_posts else "Стандартный запуск",
         }
-        if job.create_zip:
+        if job.create_zip and not updating:
             out_dir = Path(job.output_dir)
             subdir = "Model_Version_ID_Search" if job.version_id else "Model_ID_Search"
             zip_name = f"civitai-version-{job.version_id}.zip" if job.version_id else f"civitai-model-{job.model_id}.zip"
@@ -1383,8 +1402,15 @@ class AppController(QObject):
         self.logModel.append(f"Запуск восстановления каруселей: {out_dir}")
         self._start_qprocess(sys.executable, args)
 
+    @Slot()
+    def updateBatch(self):
+        self._start_batch(False, updating=True)
+
     @Slot(bool)
     def startBatch(self, failed_only: bool = False) -> None:
+        self._start_batch(failed_only, updating=False)
+
+    def _start_batch(self, failed_only=False, *, updating=False):
         if self._running:
             return
         items = self.batchModel.items()
@@ -1406,6 +1432,7 @@ class AppController(QObject):
             self.toastRequested.emit("Повреждённый batch manifest перенесён в резерв.", "warning")
         save_manifest(dest, manifest)
 
+        self._batch_updating = updating
         self._batch_dest = dest
         self._batch_manifest = manifest
         self._batch_indices = indices
@@ -1429,7 +1456,7 @@ class AppController(QObject):
             folder = batch_folder(self._batch_dest, item.model_id, item.version_id, item.title or None)
             key = job.canonical_hash()
             completed = self._batch_manifest["completed"].get(key)
-            if completed and batch_record_valid(folder, completed):
+            if not self._batch_updating and completed and batch_record_valid(folder, completed):
                 self.batchModel.update_row(row, status="done", files_count=completed.get("files", 0), error_text="")
                 self._batch_pos += 1
                 self._progress_value = float(self._batch_pos)
@@ -1451,6 +1478,10 @@ class AppController(QObject):
             self.runStateChanged.emit()
 
             args = ["-u", str(DOWNLOADER), *build_downloader_args(job, folder_name=folder.name)]
+            if self._batch_updating:
+                args[args.index("--redownload") + 1] = "2"
+                if "--restart_scan" not in args:
+                    args.append("--restart_scan")
             if job.filter_policy.skip_prompt_blacklist:
                 flat_path = self._settings_path.parent / "prompt_blocklist_active.json"
                 self.promptModel._persist()

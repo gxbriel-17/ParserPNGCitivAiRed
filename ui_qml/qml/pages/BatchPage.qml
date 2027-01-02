@@ -177,6 +177,12 @@ ScrollView {
                 font.pixelSize: Theme.fontCaption
             }
             AppButton {
+                text: "Обновить все"
+                tooltipText: "Повторно проверить все модели очереди и скачать отсутствующие изображения."
+                enabled: !controller.running && queueList.count > 0
+                onClicked: controller.updateBatch()
+            }
+            AppButton {
                 text: "Повторить ошибки"
                 enabled: !controller.running && queueList.count > 0
                 onClicked: controller.startBatch(true)

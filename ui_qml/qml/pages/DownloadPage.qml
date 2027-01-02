@@ -84,6 +84,12 @@ ColumnLayout {
             }
             Item { Layout.fillWidth: true }
             AppButton {
+                text: "Обновить коллекцию"
+                tooltipText: "Повторно проверить модель и скачать только отсутствующие изображения."
+                enabled: !controller.running && controller.urlValid
+                onClicked: controller.startCollectionUpdate()
+            }
+            AppButton {
                 text: "Проверить коллекцию"
                 tooltipText: "Проверить папку сохранения без изменения файлов. Отчёт появится в журнале."
                 enabled: !controller.running
