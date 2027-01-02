@@ -29,6 +29,7 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 from core.validator import validate_image_file, validate_video_file
 from core.disk_budget import DiskBudget, DiskSpaceError, MAX_IMAGE_BYTES, MAX_VIDEO_BYTES, is_disk_full
+from core import content_index
 from core.http_security import trusted_url
 from core.gallery_policy import item_matches_gallery_scope
 from core.api_rate_limiter import ApiRateLimiter, ApiRateLimitPaused
@@ -199,11 +200,14 @@ retry_logger: logging.Logger = logging.getLogger('CivitaiDownloader')
 RETRYABLE_EXCEPTIONS: Tuple[type[Exception], ...] = ( httpx.TimeoutException, httpx.ConnectError, httpx.RemoteProtocolError, httpx.ReadError, ConnectionResetError )
 RETRYABLE_STATUS_CODES: set[int] = { 429, 500, 502, 503, 504 }  # Added 429 for rate limiting
 
+class InvalidDownloadedImage(ValueError):
+    """A bounded retry may recover a truncated or corrupt CDN response."""
+
 def is_retryable_http_status(exception: BaseException) -> bool:
     return isinstance(exception, httpx.HTTPStatusError) and exception.response.status_code in RETRYABLE_STATUS_CODES
 
 def should_retry_exception(exception: BaseException) -> bool:
-    return isinstance(exception, RETRYABLE_EXCEPTIONS) or is_retryable_http_status(exception)
+    return isinstance(exception, (*RETRYABLE_EXCEPTIONS, InvalidDownloadedImage)) or is_retryable_http_status(exception)
 
 def return_none_after_retry(retry_state):
     self_obj = retry_state.args[0] if retry_state.args else None
@@ -1419,6 +1423,11 @@ class CivitaiDownloader:
                       cursor.executemany('INSERT INTO image_tags (image_key, tag) VALUES (?, ?)', tag_insert_data)
                  # 4. Commit
                  self.db_conn.commit()
+                 if getattr(self, "output_dir", None):
+                     try:
+                         content_index.relocate(self.db_conn, self.output_dir, quality, image_id_str, image_path)
+                     except (sqlite3.Error, OSError, ValueError) as error:
+                         self.logger.warning("Content index relocation failed: %s", error)
                  self.logger.debug(f"Marked downloaded (in DB): {image_id_str} ({quality}) -> {image_path} (Tags: {len(unique_tags)})")
              except sqlite3.Error as e:
                  self.logger.error(f"Database error marking image {image_key} as downloaded: {e}", exc_info=True)
@@ -1584,19 +1593,49 @@ class CivitaiDownloader:
                     if total_size != 0 and downloaded_size != total_size:
                          try: os.remove(part_path)
                          except OSError: pass
-                         return False, None, "Incomplete download"
+                         raise InvalidDownloadedImage("Incomplete download")
                     valid_image, validation_reason = (
                         validate_video_file(Path(part_path)) if is_video else validate_image_file(Path(part_path))
                     )
                     if not valid_image:
                          try: os.remove(part_path)
                          except OSError: pass
-                         return False, None, f"Image validation failed: {validation_reason}"
+                         raise InvalidDownloadedImage(f"Image validation failed: {validation_reason}")
+                    db = getattr(self, "db_conn", None)
+                    root = getattr(self, "output_dir", None)
+                    digest = None
+                    if db and root and not is_video:
+                        digest = await asyncio.to_thread(content_index.sha256_file, Path(part_path))
+                        try:
+                            matches = list(content_index.candidates(db, root, self.quality, digest, downloaded_size))
+                            for candidate in matches:
+                                if await asyncio.to_thread(content_index.sha256_file, candidate) != digest:
+                                    continue
+                                link = part_path + ".link"
+                                linked = False
+                                try:
+                                    os.link(candidate, link)
+                                    linked = True
+                                    os.replace(link, part_path)
+                                except OSError:
+                                    if linked:
+                                        Path(link).unlink(missing_ok=True)
+                                break
+                        except (sqlite3.Error, OSError) as error:
+                            self.logger.warning("Content deduplication unavailable: %s", error)
                     os.replace(part_path, final_image_path)
+                    if digest:
+                        try:
+                            content_index.record(db, root, self.quality, image_id, digest, downloaded_size, final_image_path)
+                        except (sqlite3.Error, ValueError, OSError) as error:
+                            self.logger.warning("Content index update failed: %s", error)
                     self.logger.debug(f"Successfully downloaded: {final_image_path}")
                     return True, final_image_path, None
 
         # Exception Handling (Final/Non-Retryable)
+        except InvalidDownloadedImage:
+            raise
+
         except RetryError as e:
             reason = f"Max retries exceeded: {e}"
             self.logger.error(f"Download failed for {target_url} after retries: {e}")

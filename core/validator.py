@@ -3,6 +3,11 @@ from __future__ import annotations
 import hashlib
 import os
 from pathlib import Path
+from core.disk_budget import MAX_IMAGE_BYTES
+
+MAX_FRAME_PIXELS = 100_000_000
+MAX_TOTAL_PIXELS = 400_000_000
+MAX_FRAMES = 256
 
 
 def detect_image_format(header: bytes) -> str | None:
@@ -26,6 +31,8 @@ def validate_image_file(path: Path) -> tuple[bool, str]:
         return False, "file_missing"
     if path.stat().st_size <= 0:
         return False, "empty_file"
+    if path.stat().st_size > MAX_IMAGE_BYTES:
+        return False, "file_too_large"
     try:
         from PIL import Image
         import warnings
@@ -37,7 +44,17 @@ def validate_image_file(path: Path) -> tuple[bool, str]:
                     return False, "unsupported_format"
                 image.verify()
             with Image.open(path) as image:
-                image.load()
+                frames = getattr(image, "n_frames", 1)
+                if frames > MAX_FRAMES:
+                    return False, "too_many_frames"
+                total = 0
+                for index in range(frames):
+                    image.seek(index)
+                    pixels = image.width * image.height
+                    total += pixels
+                    if pixels > MAX_FRAME_PIXELS or total > MAX_TOTAL_PIXELS:
+                        return False, "too_many_pixels"
+                    image.load()
         return True, fmt
     except (OSError, ValueError, SyntaxError, Image.DecompressionBombError, Image.DecompressionBombWarning):
         return False, "invalid_image"

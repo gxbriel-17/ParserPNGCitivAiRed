@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import os
+import sqlite3
 import logging
 import sys
 import tempfile
@@ -103,6 +105,31 @@ class AtomicDownloaderWriteTests(unittest.IsolatedAsyncioTestCase):
             success, _, _ = await downloader.download_image(
                 {"id": 42, "url": "https://image.civitai.com/test.png"}, tmp)
             self.assertFalse(success)
+
+    async def test_identical_images_keep_distinct_paths_and_content_records(self):
+        from image_fixtures import PNG
+        from core import content_index
+        downloader = self.make_downloader(_Response(PNG, "image/png"))
+        with tempfile.TemporaryDirectory() as tmp:
+            downloader.output_dir = tmp
+            downloader.db_conn = sqlite3.connect(":memory:")
+            try:
+                first = await downloader.download_image({"id": 1, "url": "https://image.civitai.com/a.png"}, tmp)
+                second = await downloader.download_image({"id": 2, "url": "https://image.civitai.com/b.png"}, tmp)
+                self.assertTrue(first[0] and second[0])
+                self.assertNotEqual(first[1], second[1])
+                self.assertEqual(Path(second[1]).read_bytes(), PNG)
+                self.assertTrue(os.path.samefile(first[1], second[1]))
+                rows = downloader.db_conn.execute("SELECT image_id, sha256 FROM content_index ORDER BY image_id").fetchall()
+                self.assertEqual([row[0] for row in rows], ["1", "2"])
+                self.assertEqual(rows[0][1], rows[1][1])
+                moved = Path(tmp) / "moved.png"
+                os.replace(second[1], moved)
+                content_index.relocate(downloader.db_conn, tmp, "HD", 2, moved)
+                self.assertEqual(downloader.db_conn.execute(
+                    "SELECT path FROM content_index WHERE image_id='2'").fetchone()[0], str(moved.resolve()))
+            finally:
+                downloader.db_conn.close()
 
 
 if __name__ == "__main__":
