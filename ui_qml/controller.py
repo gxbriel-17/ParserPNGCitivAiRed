@@ -1411,6 +1411,24 @@ class AppController(QObject):
         from core.tag_catalog import search_catalog
         return search_catalog(self._tag_catalog, query)
 
+    @Property("QVariantList", notify=settingsChanged)
+    def selectedImageTags(self):
+        from core.tag_search import tag_ids
+        try:
+            ids = tag_ids(self._global_tags)
+        except ValueError:
+            return []
+        return [{"id": ident, "name": self._tag_catalog.get(ident, "Тег")} for ident in ids]
+
+    @Slot(str)
+    def removeImageTag(self, ident):
+        from core.tag_search import tag_ids
+        try:
+            ids = tag_ids(self._global_tags)
+        except ValueError:
+            return
+        self.globalTags = ", ".join(value for value in ids if value != ident)
+
     @Slot(str)
     def addImageTag(self, ident):
         from core.tag_search import tag_ids
@@ -1454,6 +1472,7 @@ class AppController(QObject):
         except OSError:
             error = "Не удалось сохранить справочник на диск."
         self.tagCatalogChanged.emit()
+        self.settingsChanged.emit()
         self.toastRequested.emit(error or f"Справочник дополнен. Всего тегов: {len(self._tag_catalog)}.",
                                  "error" if error else "success")
 

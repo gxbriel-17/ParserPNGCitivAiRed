@@ -301,3 +301,33 @@ def test_russian_log_and_file_details(tmp_path: Path, qapp):
     assert ctrl.logModel.data(ctrl.logModel.index(1, 0)) == "Папка сохранения: H:/Gallery"
     ctrl.logModel.setOriginal(True)
     assert ctrl.logModel.data(ctrl.logModel.index(1, 0)) == "Output Directory: H:/Gallery"
+
+
+def test_download_modes_have_independent_start_conditions(qml_env, qapp):
+    from PySide6.QtCore import QObject
+    engine, ctrl, msgs, _tmp = qml_env
+    window = engine.rootObjects()[0]
+    page = window.findChild(QObject, "downloadPage")
+    assert page is not None
+    ctrl.url = "https://civitai.com/models/123"
+    ctrl.globalTags = ""
+    assert page.property("canStartCurrent")
+    page.setProperty("tagMode", True)
+    qapp.processEvents()
+    assert not page.property("canStartCurrent")
+    ctrl.globalTags = "4"
+    qapp.processEvents()
+    assert page.property("canStartCurrent")
+    ctrl.url = ""
+    page.setProperty("tagMode", False)
+    qapp.processEvents()
+    assert not page.property("canStartCurrent")
+    assert [msg for msg in msgs if not msg.startswith("QFontDatabase: Cannot find font directory")] == []
+
+
+def test_selected_tag_labels_and_removal(tmp_path, qapp):
+    ctrl = AppController(settings_path=tmp_path / "settings.json")
+    ctrl.globalTags = "4, 66"
+    assert ctrl.selectedImageTags == [{"id": "4", "name": "anime"}, {"id": "66", "name": "person"}]
+    ctrl.removeImageTag("4")
+    assert ctrl.globalTags == "66"

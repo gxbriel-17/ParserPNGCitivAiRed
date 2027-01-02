@@ -6,8 +6,10 @@ import "../components"
 
 ColumnLayout {
     id: page
+    objectName: "downloadPage"
     property bool advancedOpen: false
-    property bool globalSearchOpen: false
+    property bool tagMode: false
+    property bool showTagIds: false
     property var tagMatches: []
     property bool showApiKey: false
     signal openFilters()
@@ -15,12 +17,41 @@ ColumnLayout {
     function showQuickFilters() { quickFilters.openFilters() }
     function quickFiltersOpen() { return quickFilters.isOpen() }
 
+    readonly property bool canStartCurrent: !controller.running && (tagMode ? controller.globalTags.trim().length > 0 : controller.urlValid)
+    function startCurrentDownload() {
+        if (!canStartCurrent) return
+        if (tagMode) controller.startGlobalTagSearch()
+        else controller.startDownload()
+    }
+
     function focusUrlField() {
+        page.tagMode = false
         urlField.forceActiveFocus()
         urlField.selectAll()
     }
 
     spacing: Theme.sp12
+
+    RowLayout {
+        Layout.fillWidth: true
+        spacing: Theme.sp8
+        Text {
+            text: "Источник загрузки"
+            color: Theme.textSecondary
+            font.family: Theme.fontFamily
+        }
+        AppButton {
+            text: "По ссылке на модель"
+            variant: page.tagMode ? "secondary" : "primary"
+            onClicked: page.tagMode = false
+        }
+        AppButton {
+            text: "По тегам · все галереи"
+            variant: page.tagMode ? "primary" : "secondary"
+            onClicked: page.tagMode = true
+        }
+        Item { Layout.fillWidth: true }
+    }
 
     ScrollView {
         id: scroller
@@ -38,7 +69,7 @@ ColumnLayout {
             Layout.fillWidth: true
             spacing: Theme.sp8
             Text {
-                text: "Загрузка галереи"
+                text: page.tagMode ? "Загрузка по тегам" : "Загрузка галереи модели"
                 font.family: Theme.fontFamily
                 font.pixelSize: Theme.fontPageTitle
                 font.weight: Font.DemiBold
@@ -46,13 +77,14 @@ ColumnLayout {
             }
             Text {
                 Layout.fillWidth: true
-                text: "Укажите ссылку на модель или версию Civitai."
+                text: page.tagMode ? "Скачивание из всех галерей Civitai по выбранным тегам." : "Скачивание изображений из галереи модели или конкретной версии."
                 font.family: Theme.fontFamily
                 font.pixelSize: Theme.fontCaption
                 color: Theme.textSecondary
                 wrapMode: Text.Wrap
             }
             Flow {
+                visible: !page.tagMode
                 Layout.fillWidth: true
                 spacing: Theme.sp8
                 AppButton {
@@ -83,16 +115,131 @@ ColumnLayout {
 
         QuickFilters { id: quickFilters; Layout.fillWidth: true }
 
+        AppCard {
+            visible: page.tagMode
+            Layout.fillWidth: true
+            SectionHeader {
+                title: "Теги изображений"
+                subtitle: "Найдите тег, добавьте его к выбранным и запустите скачивание из всех галерей."
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                AppTextField {
+                    id: tagNameField
+                    Layout.fillWidth: true
+                    placeholderText: "Название тега, например anime"
+                    onTextEdited: page.tagMatches = controller.findImageTags(text)
+                }
+                AppButton {
+                    text: controller.tagCatalogBusy ? "Обновление…" : "Расширить справочник"
+                    enabled: !controller.tagCatalogBusy
+                    tooltipText: "Добавить теги из следующих страниц публичной галереи"
+                    onClicked: controller.refreshImageTags()
+                }
+            }
+            Connections {
+                target: controller
+                function onTagCatalogChanged() {
+                    page.tagMatches = controller.findImageTags(tagNameField.text)
+                }
+            }
+            Text {
+                Layout.fillWidth: true
+                visible: tagNameField.text.length > 0 && page.tagMatches.length === 0
+                text: "В локальном справочнике совпадений нет. Можно расширить справочник или ввести ID."
+                color: Theme.textSecondary
+                wrapMode: Text.Wrap
+            }
+            Repeater {
+                model: page.tagMatches
+                delegate: RowLayout {
+                    required property var modelData
+                    Layout.fillWidth: true
+                    Text {
+                        Layout.fillWidth: true
+                        text: modelData.name + "  ·  #" + modelData.id
+                        color: Theme.textPrimary
+                        elide: Text.ElideRight
+                    }
+                    AppButton {
+                        text: "Добавить тег"
+                        onClicked: controller.addImageTag(modelData.id)
+                    }
+                }
+            }
+            Text {
+                Layout.fillWidth: true
+                text: "Справочник неполный. Совпадения берутся из публичных изображений."
+                color: Theme.textSecondary
+                wrapMode: Text.Wrap
+            }
+            Text {
+                text: "Выбранные теги"
+                color: Theme.textPrimary
+                font.weight: Font.DemiBold
+            }
+            Flow {
+                Layout.fillWidth: true
+                spacing: Theme.sp8
+                Repeater {
+                    model: controller.selectedImageTags
+                    delegate: AppButton {
+                        required property var modelData
+                        text: modelData.name + "  ·  #" + modelData.id + "  ×"
+                        tooltipText: "Удалить тег"
+                        onClicked: controller.removeImageTag(modelData.id)
+                    }
+                }
+                Text {
+                    visible: controller.selectedImageTags.length === 0
+                    text: "Пока ничего не выбрано"
+                    color: Theme.textSecondary
+                }
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                Text {
+                    text: "Условие"
+                    color: Theme.textSecondary
+                }
+                AppComboBox {
+                    model: ["Все теги одновременно", "Любой из тегов"]
+                    currentIndex: controller.globalTagMode === "or" ? 1 : 0
+                    onActivated: controller.globalTagMode = currentIndex === 1 ? "or" : "and"
+                }
+                Item { Layout.fillWidth: true }
+                AppButton {
+                    variant: "ghost"
+                    text: page.showTagIds ? "Скрыть ввод ID" : "Ввести ID вручную"
+                    onClicked: page.showTagIds = !page.showTagIds
+                }
+            }
+            AppTextField {
+                Layout.fillWidth: true
+                visible: page.showTagIds
+                placeholderText: "ID тегов через пробел или запятую"
+                text: controller.globalTags
+                onTextEdited: controller.globalTags = text
+            }
+            Text {
+                Layout.fillWidth: true
+                text: "Результаты сохраняются в Tag_Search. Фильтры и папка сохранения общие."
+                color: Theme.textSecondary
+                wrapMode: Text.Wrap
+            }
+        }
+
         // Source card
         AppCard {
             Layout.fillWidth: true
 
             SectionHeader {
-                title: "Источник"
-                subtitle: "Поддерживаются ссылки civitai.com и civitai.red на модель или конкретную версию."
+                title: page.tagMode ? "Папка и доступ" : "Источник"
+                subtitle: page.tagMode ? "Параметры сохранения для глобального поиска." : "Поддерживаются ссылки civitai.com и civitai.red на модель или конкретную версию."
             }
 
             RowLayout {
+                visible: !page.tagMode
                 Layout.fillWidth: true
                 spacing: Theme.sp8
                 AppTextField {
@@ -113,7 +260,7 @@ ColumnLayout {
             RowLayout {
                 Layout.fillWidth: true
                 spacing: Theme.sp8
-                visible: controller.url.length > 0
+                visible: !page.tagMode && controller.url.length > 0
 
                 Rectangle {
                     radius: Theme.r8
@@ -256,6 +403,7 @@ ColumnLayout {
                 ColumnLayout {
                     Layout.fillWidth: true
                     spacing: Theme.sp4
+                    visible: !page.tagMode
                     Text { text: "Версии модели"; font.family: Theme.fontFamily; font.pixelSize: Theme.fontCaption; color: Theme.textSecondary }
                     AppComboBox {
                         Layout.fillWidth: true
@@ -336,7 +484,8 @@ ColumnLayout {
                     }
                     AppTextField {
                         Layout.fillWidth: true
-                        placeholderText: "Tag ID(s) через запятую"
+                        visible: !page.tagMode
+                        placeholderText: "Фильтр тегов модели · ID через запятую"
                         text: controller.tagIds
                         onTextEdited: controller.tagIds = text
                     }
@@ -510,103 +659,7 @@ ColumnLayout {
                 AppButton { text: "Все"; implicitHeight: 34; onClicked: controller.setLevelPreset([1, 2, 4, 8, 16]) }
             }
         }
-        AppCard {
-            Layout.fillWidth: true
-            RowLayout {
-                Layout.fillWidth: true
-                SectionHeader {
-                    Layout.fillWidth: true
-                    title: "Глобальный поиск по тегам"
-                    subtitle: "Поиск по названиям из локального справочника или по ID."
-                }
-                AppButton {
-                    variant: "ghost"
-                    text: page.globalSearchOpen ? "Свернуть ▾" : "Открыть ▸"
-                    onClicked: page.globalSearchOpen = !page.globalSearchOpen
-                }
-            }
-            RowLayout {
-                visible: page.globalSearchOpen
-                Layout.fillWidth: true
-                AppTextField {
-                    id: tagNameField
-                    Layout.fillWidth: true
-                    placeholderText: "Название тега, например anime"
-                    onTextEdited: page.tagMatches = controller.findImageTags(text)
-                }
-                AppButton {
-                    text: controller.tagCatalogBusy ? "Обновление…" : "Расширить справочник"
-                    enabled: !controller.tagCatalogBusy
-                    tooltipText: "Добавить теги из следующих страниц публичной галереи"
-                    onClicked: controller.refreshImageTags()
-                }
-            }
-            Connections {
-                target: controller
-                function onTagCatalogChanged() {
-                    page.tagMatches = controller.findImageTags(tagNameField.text)
-                }
-            }
-            ColumnLayout {
-                visible: page.globalSearchOpen && page.tagMatches.length > 0
-                Layout.fillWidth: true
-                spacing: Theme.sp4
-                Repeater {
-                    model: page.tagMatches
-                    delegate: RowLayout {
-                        required property var modelData
-                        Layout.fillWidth: true
-                        Text {
-                            Layout.fillWidth: true
-                            text: modelData.name + "  ·  #" + modelData.id
-                            color: Theme.textPrimary
-                            font.family: Theme.fontFamily
-                            elide: Text.ElideRight
-                        }
-                        AppButton {
-                            text: "Добавить"
-                            onClicked: controller.addImageTag(modelData.id)
-                        }
-                    }
-                }
-            }
-            Text {
-                visible: page.globalSearchOpen
-                Layout.fillWidth: true
-                wrapMode: Text.Wrap
-                text: "Справочник содержит теги из просмотренных публичных изображений. Совпадения могут быть неполными. Добавьте нужные ID в список ниже."
-                color: Theme.textSecondary
-                font.family: Theme.fontFamily
-            }
-            RowLayout {
-                visible: page.globalSearchOpen
-                Layout.fillWidth: true
-                AppTextField {
-                    Layout.fillWidth: true
-                    placeholderText: "ID выбранных тегов через пробел или запятую"
-                    text: controller.globalTags
-                    onTextEdited: controller.globalTags = text
-                }
-                AppComboBox {
-                    model: ["AND · все", "OR · любой"]
-                    currentIndex: controller.globalTagMode === "or" ? 1 : 0
-                    onActivated: controller.globalTagMode = currentIndex === 1 ? "or" : "and"
-                }
-                AppButton {
-                    text: "Запустить поиск"
-                    enabled: !controller.running && controller.globalTags.trim().length > 0
-                    onClicked: controller.startGlobalTagSearch()
-                }
-            }
-            Text {
-                visible: page.globalSearchOpen
-                Layout.fillWidth: true
-                wrapMode: Text.Wrap
-                text: "Результаты сохраняются в Tag_Search. Применяются текущие фильтры галереи."
-                color: Theme.textSecondary
-                font.family: Theme.fontFamily
-            }
-        }
+
 
     }
     }
@@ -619,9 +672,9 @@ ColumnLayout {
         AppButton {
             variant: "primary"
             large: true
-            text: controller.createZip ? "Начать загрузку и создать ZIP" : "Начать загрузку"
-            enabled: controller.urlValid && !controller.running
-            onClicked: controller.startDownload()
+            text: page.tagMode ? "Скачать по тегам" : (controller.createZip ? "Начать загрузку и создать ZIP" : "Скачать галерею модели")
+            enabled: page.canStartCurrent
+            onClicked: page.startCurrentDownload()
         }
 
         AppButton {

@@ -40,6 +40,7 @@ ApplicationWindow {
         sequence: "Ctrl+Shift+V"
         onActivated: {
             win.currentPage = 0
+            downloadPage.focusUrlField()
             controller.pasteUrlFromClipboard()
             toast.showToast("Ссылка вставлена из буфера", "info")
         }
@@ -50,8 +51,8 @@ ApplicationWindow {
             if (controller.running || shortcutDialog.opened || downloadPage.quickFiltersOpen() || batchPage.quickFiltersOpen()) return
             if (win.currentPage === 1 && controller.batchModel.rowCount() > 0)
                 controller.startBatch(false)
-            else if (win.currentPage === 0 && controller.urlValid)
-                controller.startDownload()
+            else if (win.currentPage === 0)
+                downloadPage.startCurrentDownload()
         }
     }
     Shortcut {

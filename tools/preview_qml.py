@@ -11,6 +11,7 @@ parser.add_argument("--page", type=int, default=2, choices=range(8))
 parser.add_argument("--width", type=int, default=1440)
 parser.add_argument("--height", type=int, default=900)
 parser.add_argument("--dark", action="store_true")
+parser.add_argument("--tag-mode", action="store_true", help="Preview tag download mode")
 parser.add_argument("--open-filters", action="store_true")
 parser.add_argument("--open-log", action="store_true")
 parser.add_argument("--hover", nargs=2, type=int, metavar=("X", "Y"), help="Move the pointer to a window coordinate before capture")
@@ -40,6 +41,11 @@ with tempfile.TemporaryDirectory(prefix="qml-preview-") as temp:
     window.setWidth(args.width)
     window.setHeight(args.height)
     window.setProperty("currentPage", args.page)
+    if args.tag_mode:
+        from PySide6.QtCore import QObject
+        page = window.findChild(QObject, "downloadPage")
+        page.setProperty("tagMode", True)
+        controller.globalTags = "4, 66"
     if args.open_log:
         window.setProperty("logExpanded", True)
         controller._handle_line("2027-01-02 12:00:00,001 - INFO - Scanning combined gallery for model 7240")
