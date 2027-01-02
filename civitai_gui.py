@@ -22,6 +22,12 @@ from core.batch_download import (batch_folder, count_images, discover_urls, load
                                  source_folder_names, validate_destination)
 from core.civitai_url import parse_civitai_model_url
 from core.blocklist import BlocklistConfig, MALE_STRICT_CATEGORY
+from core.collection_update import (
+    discover_collection_targets,
+    load_update_state,
+    pending_update_targets,
+    save_update_state,
+)
 from core.contracts import FilterPolicy, JobSpec
 from core.downloader_args import build_downloader_args
 from core.http_security import CivitaiApiRedirectHandler
@@ -459,6 +465,8 @@ class CivitaiGui:
         self.repair_button.pack(side="left", padx=(0, 8))
         self.batch_button = ttk.Button(actions, text="Пакетная загрузка…", command=self._open_batch)
         self.batch_button.pack(side="left", padx=(0, 8))
+        self.update_collection_button = ttk.Button(actions, text="Обновить…", command=self._open_collection_update)
+        self.update_collection_button.pack(side="left", padx=(0, 8))
         ttk.Button(actions, text="Открыть папку", command=self._open_output).pack(side="right")
         ttk.Button(actions, text="Клавиши · F1", command=self._shortcut_help).pack(side="right", padx=(0, 8))
         progress = ttk.Frame(footer)
@@ -822,6 +830,107 @@ class CivitaiGui:
                             ("done", 1 if failures else 0, None, f"Пакет завершён. Ошибок моделей: {failures}."))
         except Exception as error:
             self.events.put(("error", f"Пакетная загрузка: {error}"))
+
+    def _open_collection_update(self) -> None:
+        if self.running:
+            return
+        root_dir = Path(self.output_var.get().strip() or ".").expanduser()
+        targets = discover_collection_targets(root_dir)
+        if not targets:
+            messagebox.showinfo("Обновление коллекции", f"В папке {root_dir} не найдено сохранённых моделей.", parent=self.root)
+            return
+        state = load_update_state(root_dir)
+        pending = pending_update_targets(targets, state)
+        if not pending and messagebox.askyesno(
+            "Обновление коллекции",
+            "Все модели из предыдущего цикла уже обновлены. Начать новый цикл проверки?",
+            parent=self.root,
+        ):
+            state = {"version": 1, "completed": {}, "failed": {}, "in_progress": {}}
+            save_update_state(root_dir, state)
+            pending = targets
+        if not pending:
+            return
+        if not messagebox.askyesno(
+            "Обновить коллекцию",
+            f"Проверить и докачать новые версии/изображения для {len(pending)} моделей в {root_dir}?\n\n"
+            "Существующие файлы и папки сохраняются. Используются текущие фильтры и лимит на модель.",
+            parent=self.root,
+        ):
+            return
+        try:
+            previous = self.url_var.get()
+            try:
+                self.url_var.set(pending[0].url)
+                base_job = self._build_job()
+            finally:
+                self.url_var.set(previous)
+        except (ValueError, OSError) as err:
+            messagebox.showerror("Обновление коллекции", str(err), parent=self.root)
+            return
+        api_key = self.api_key_var.get().strip()
+        self.running = True
+        self.cancel_requested = False
+        self.start_button.configure(state="disabled")
+        self.repair_button.configure(state="disabled")
+        self.batch_button.configure(state="disabled")
+        self.stop_button.configure(state="normal")
+        threading.Thread(
+            target=self._run_collection_update,
+            args=(base_job, root_dir, pending, state, api_key),
+            daemon=True,
+        ).start()
+
+    def _run_collection_update(self, base_job, root_dir, pending, state, api_key) -> None:
+        env = os.environ.copy()
+        env.pop("CIVITAI_API_KEY", None)
+        env.update(PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
+        if api_key:
+            env["CIVITAI_API_KEY"] = api_key
+        failures = 0
+        for idx, item in enumerate(pending, 1):
+            if self.cancel_requested:
+                break
+            state["in_progress"][item.key] = {"before": item.existing_files}
+            save_update_state(root_dir, state)
+            job = replace(
+                base_job,
+                model_id=item.model_id if item.model_id != "0" else (item.version_id or "0"),
+                version_id=item.version_id,
+                source_url=item.url,
+                output_dir=str(root_dir),
+                redownload=False,
+                restart_scan=True,
+                create_zip=False,
+            )
+            args = build_downloader_args(job, folder_name=item.folder.name) + ["--restart_scan"]
+            self.events.put(("status", f"Обновление {idx}/{len(pending)}: {item.title}"))
+            self.process = subprocess.Popen(
+                [str(PYTHON), "-u", str(DOWNLOADER), *args],
+                cwd=REPO_DIR, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                encoding="utf-8", errors="replace", env=env,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            assert self.process.stdout is not None
+            for line in self.process.stdout:
+                if line.strip():
+                    self._handle_child_line(line.strip())
+            code = self.process.wait()
+            self.process = None
+            if self.cancel_requested:
+                break
+            if code:
+                failures += 1
+                state["failed"][item.key] = {"code": code}
+            else:
+                state["failed"].pop(item.key, None)
+                state["completed"][item.key] = {"files_before": item.existing_files}
+                state["in_progress"].pop(item.key, None)
+            save_update_state(root_dir, state)
+        self.events.put(
+            ("cancelled",) if self.cancel_requested
+            else ("done", 1 if failures else 0, None, f"Обновление завершено. Ошибок: {failures}.")
+        )
 
     def _build_job(self, repair: bool = False) -> JobSpec:
         try:
