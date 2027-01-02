@@ -12,11 +12,13 @@ def build_downloader_args(job: JobSpec, *, folder_name: str, redownload: bool | 
         args = ["--mode", "2", "--model_id", job.model_id]
         if job.version_distribution == "balanced":
             args.append("--balanced_versions")
+        elif job.version_distribution == "newest":
+            args.append("--newest_versions")
     args += [
         "--quality", "2" if job.quality == "original" else "1",
         "--redownload", "1" if (job.redownload if redownload is None else redownload) else "2",
         "--no_videos", "--no_sort", "--semaphore_limit", str(job.workers),
-        "--gui_progress", "--output_dir", job.output_dir,
+        "--gui_progress", "--separate_carousel_quota", "--output_dir", job.output_dir,
         "--gallery_sort", job.sort, "--gallery_period", job.period,
         "--browsing_levels", ",".join(str(level) for level in job.filter_policy.browsing_levels),
         "--folder_name", folder_name,

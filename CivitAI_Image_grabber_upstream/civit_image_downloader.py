@@ -314,7 +314,9 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--retries", type=int, default=DEFAULT_RETRIES, help="Number of retries for failures.")
     parser.add_argument("--max_images", type=int, default=None, help="Maximum number of images to download (default: unlimited).")
     parser.add_argument("--max_new_images", type=int, default=None, help="Maximum number of newly downloaded images, excluding already tracked images.")
-    parser.add_argument("--balanced_versions", action="store_true", help="Distribute new downloads across model versions.")
+    strategy = parser.add_mutually_exclusive_group()
+    strategy.add_argument("--newest_versions", action="store_true", help="Download versions by publication date, newest first.")
+    strategy.add_argument("--balanced_versions", action="store_true", help="Distribute new downloads across model versions.")
     parser.add_argument("--separate_carousel_quota", action="store_true",
                         help="Count carousel completion frames separately from the new-image quota.")
     parser.add_argument("--verify_existing_posts", action="store_true", help="Check previously downloaded posts for missing frames.")
@@ -326,6 +328,8 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--videos_only", action='store_true', help="Skip images, download video files only.")
     parser.add_argument("--deep_scan", action='store_true', help="Enable deep scan for users exceeding the 50K API pagination cap. Uses bi-directional pagination and per-model-version queries to retrieve all images.")
     args = parser.parse_args()
+    if args.newest_versions:
+        args.separate_carousel_quota = True
     if args.complete_existing_only:
         args.verify_existing_posts = True
         args.redownload = 2
@@ -3121,6 +3125,9 @@ class CivitaiDownloader:
             os.rmdir(staging_dir)
         except OSError:
             self.logger.info(f"Gallery staging folder retained for recovery: {staging_dir}")
+        if info.get("_strict_version") and (info.get("post_cursors") or
+                getattr(self, "_gallery_download_failures", 0) != failures_before):
+            raise RuntimeError("Version has incomplete downloads; resume before advancing.")
         return total
 
     async def _run_model_id_download(self, model_id: str, target_dir: str, parent_result_key: str) -> int:
@@ -3152,6 +3159,9 @@ class CivitaiDownloader:
         if audit_count and self.max_new_images and self._quota_count() >= self.max_new_images:
             self._mark_gallery_limit_reached(parent_result_key)
             return audit_count
+        if getattr(self.args, "newest_versions", False):
+            self._write_model_info_txt(target_dir, model_id=model_id)
+            return audit_count + await self._run_newest_model_download(model_id, target_dir, parent_result_key, params)
         if getattr(self.args, "balanced_versions", False):
             self._write_model_info_txt(target_dir, model_id=model_id)
             return audit_count + await self._run_balanced_model_download(model_id, target_dir, parent_result_key, params)
@@ -3173,6 +3183,36 @@ class CivitaiDownloader:
             self._image_api_url(**params), target_dir,
             {"_scope_model": str(model_id), "_scope_versions": [v[0] for v in versions]}, parent_result_key, None
         )
+
+    async def _run_newest_model_download(self, model_id, target_dir, context, common_params):
+        from core.version_strategy import publication_order
+        data = await self._source_model_details(model_id)
+        versions = publication_order((data or {}).get("modelVersions") or [])
+        if not versions:
+            raise RuntimeError(f"Could not resolve versions for model {model_id}.")
+        total = 0
+        for position, version in enumerate(versions, 1):
+            if self.max_new_images and self._quota_count() >= self.max_new_images:
+                break
+            if self.max_images and self.images_downloaded_count >= self.max_images:
+                break
+            version_id = version["id"]
+            self.logger.info("Version %s/%s: %s (%s), published %s", position, len(versions),
+                             version_id, version.get("name", ""), version.get("publishedAt") or "unknown")
+            if getattr(self.args, "gui_progress", False):
+                _emit_gui_event("version-progress", position=position, total=len(versions),
+                                version_id=version_id, name=version.get("name") or str(version_id))
+            params = dict(common_params)
+            params.pop("modelId", None)
+            params["modelVersionId"] = version_id
+            failures = getattr(self, "_gallery_download_failures", 0)
+            total += await self._run_model_version_gallery_download(
+                self._image_api_url(**params), target_dir,
+                {"_scope_model": str(model_id), "_scope_versions": [version_id],
+                 "_scope_version": version_id, "_strict_version": True}, context, None)
+            if getattr(self, "_gallery_download_failures", 0) != failures:
+                raise RuntimeError(f"Version {version_id} has failed downloads; retry before advancing.")
+        return total
 
     async def _run_balanced_model_download(self, model_id, target_dir, context, common_params):
         """Round-robin version cursors, redistributing unused new-image quota."""

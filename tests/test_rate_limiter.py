@@ -757,3 +757,51 @@ class GalleryCheckpointTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class NewestVersionIntegrationTests(unittest.TestCase):
+    def test_publication_order_and_global_unique_quota(self):
+        async def run(directory):
+            dl = make_downloader(directory, mode=2, model_id="99", max_new_images=3,
+                                 newest_versions=True, separate_carousel_quota=True)
+            dl.api_limiter = ApiRateLimiter(interval=0)
+            dl.run_results["model:99"] = {
+                "success_count": 0, "skipped_count": 0, "no_meta_count": 0,
+                "api_items": 0, "status": "Pending", "reason": None, "sub_details": {},
+            }
+            dl._source_model_details = AsyncMock(return_value={"modelVersions": [
+                {"id": 1, "publishedAt": "2022-01-01", "updatedAt": "2026-01-01"},
+                {"id": 2, "publishedAt": "2024-01-01"},
+                {"id": 3, "publishedAt": "2023-01-01"},
+            ]})
+            requests = []
+            def handler(url, _):
+                query = parse_qs(urlparse(url).query)
+                version = int(query["modelVersionId"][0])
+                requests.append(version)
+                self.assertEqual(query["sort"], [dl.args.gallery_sort])
+                counts = {2: 2, 3: 2, 1: 2}
+                items = [{"id": version * 100 + n, "type": "image", "browsingLevel": 1,
+                          "modelVersionIds": [version],
+                          "url": f"https://image.civitai.com/{version * 100 + n}.png"}
+                         for n in range(1, counts[version] + 1)]
+                return FakeResponse(200, json_data={"items": items, "metadata": {}})
+            api = FakeApiClient(handler)
+            downloads = FakeDownloadClient(PNG)
+            class HybridClient:
+                is_closed = False
+                async def get(self, url, **kwargs):
+                    return await api.get(url, **kwargs)
+                def stream(self, method, url, **kwargs):
+                    return downloads.stream(method, url, **kwargs)
+            dl._client = HybridClient()
+            try:
+                target = os.path.join(directory, "gallery")
+                await dl._run_model_id_download("99", target, "model:99")
+                self.assertEqual(requests[:2], [2, 3])
+                self.assertNotIn(1, requests)
+                self.assertEqual(dl._quota_count(), 3)
+                self.assertEqual(len(list(Path(target).rglob("*.png"))), 3)
+            finally:
+                dl.db_conn.close()
+        with tempfile.TemporaryDirectory() as directory:
+            asyncio.run(run(directory))

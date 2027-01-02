@@ -48,7 +48,7 @@ def _resolve_settings_path() -> Path:
 
 
 SETTINGS = _resolve_settings_path()
-VERSION_DISTRIBUTION_LABELS = {"combined": "Общая галерея", "balanced": "Равномерно по версиям"}
+VERSION_DISTRIBUTION_LABELS = {"combined": "Общая галерея", "balanced": "Равномерно по версиям", "newest": "Сначала новые версии"}
 VERSION_DISTRIBUTION_VALUES = {label: key for key, label in VERSION_DISTRIBUTION_LABELS.items()}
 LEGACY_SETTINGS = APP_DIR / "civitai_gui_settings.json"
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".avif"}
@@ -1013,6 +1013,11 @@ class CivitaiGui:
         ttk.Spinbox(frame, from_=0, to=100000, textvariable=limit, width=12).grid(row=5, column=1, sticky="w", padx=6)
         ttk.Label(frame, text="Используются фильтры главного окна. Карусели завершаются сверх лимита.\nИсходная коллекция сохраняется. ZIP в пакетном режиме отключён.",
                   wraplength=590).grid(row=6, column=0, columnspan=3, sticky="w", pady=8)
+        batch_strategy = tk.StringVar(value=VERSION_DISTRIBUTION_LABELS.get(
+            self.settings.get("batch_version_distribution", "balanced"), VERSION_DISTRIBUTION_LABELS["balanced"]))
+        ttk.Label(frame, text="Порядок версий").grid(row=7, column=0, sticky="w")
+        ttk.Combobox(frame, textvariable=batch_strategy, state="readonly",
+                     values=tuple(VERSION_DISTRIBUTION_LABELS.values())).grid(row=7, column=1, sticky="ew", padx=6)
         def start_batch():
             try:
                 plan = parse_urls(links.get("1.0", "end"))
@@ -1051,11 +1056,12 @@ class CivitaiGui:
                     self.url_var.set(previous)
                 job = replace(job, output_dir=str(dest), image_limit=cap, redownload=False,
                               restart_scan=False, verify_existing_posts=False, create_zip=False,
-                              version_distribution="balanced")
+                              version_distribution=VERSION_DISTRIBUTION_VALUES[batch_strategy.get()])
             except (ValueError, OSError, TypeError) as error:
                 messagebox.showerror("Пакетная загрузка", str(error), parent=win)
                 return
-            self.settings.update(batch_source=source.get(), batch_destination=str(dest), batch_limit=str(cap))
+            self.settings.update(batch_source=source.get(), batch_destination=str(dest), batch_limit=str(cap),
+                                 batch_version_distribution=VERSION_DISTRIBUTION_VALUES[batch_strategy.get()])
             self._save_settings()
             api_key = self.api_key_var.get().strip()
             self.api_key_var.set("")
@@ -1177,7 +1183,6 @@ class CivitaiGui:
                 (folder / "civitai_link.url").write_text(f"[InternetShortcut]\nURL={url}\n", encoding="utf-8")
                 _write_model_info_file(folder, url, model_id=model_id)
                 args = build_downloader_args(current, folder_name=folder.name)
-                args.append("--separate_carousel_quota")
                 if complete_existing_only:
                     args.append("--complete_existing_only")
                 if job.filter_policy.skip_prompt_blacklist:
@@ -1611,6 +1616,8 @@ class CivitaiGui:
                     self._publish_progress_event(("download-count", int(event["count"])))
                 elif event.get("type") == "page-progress":
                     self._publish_progress_event(("download-progress", int(event["page"]), int(event["downloaded"]), int(event["skipped"]), int(event["api_items"])))
+                elif event.get("type") == "version-progress":
+                    self.events.put(("status", f"Версия {int(event['position'])}/{int(event['total'])} · {event.get('name', '')}"))
                 elif event.get("type") == "stage-progress":
                     stage = event["stage"]
                     if stage not in {"carousels", "organize"}:
