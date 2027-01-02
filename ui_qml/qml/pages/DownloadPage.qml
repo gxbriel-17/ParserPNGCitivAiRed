@@ -31,6 +31,38 @@ ColumnLayout {
             width: scroller.availableWidth
             spacing: Theme.sp16
 
+        AppCard {
+            Layout.fillWidth: true
+            SectionHeader {
+                title: "Глобальный поиск по тегам"
+                subtitle: "Поиск изображений по числовым ID тегов во всех галереях."
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                AppTextField {
+                    Layout.fillWidth: true
+                    placeholderText: "ID тегов через пробел или запятую"
+                    text: controller.globalTags
+                    onTextEdited: controller.globalTags = text
+                }
+                AppComboBox {
+                    model: ["AND · все", "OR · любой"]
+                    currentIndex: controller.globalTagMode === "or" ? 1 : 0
+                    onActivated: controller.globalTagMode = currentIndex === 1 ? "or" : "and"
+                }
+                AppButton {
+                    text: "Запустить поиск"
+                    enabled: !controller.running && controller.globalTags.trim().length > 0
+                    onClicked: controller.startGlobalTagSearch()
+                }
+            }
+            Text {
+                text: "Результаты сохраняются в Tag_Search. Применяются текущие фильтры галереи."
+                color: Theme.textSecondary
+                font.family: Theme.fontFamily
+            }
+        }
+
         // Page title
         RowLayout {
             Layout.fillWidth: true

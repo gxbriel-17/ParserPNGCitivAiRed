@@ -278,7 +278,9 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--quality", type=int, choices=[1, 2], help="Image quality: 1=SD, 2=HD.")
     parser.add_argument("--redownload", type=int, choices=[1, 2], default=2, help="Allow re-downloading tracked images: 1=Yes, 2=No.")
     parser.add_argument("--restart_scan", action="store_true", help="Scan from the first gallery page while keeping downloaded files.")
-    parser.add_argument("--mode", type=int, choices=[1, 2, 3, 4], help="Download mode (required if not interactive).")
+    parser.add_argument("--mode", type=int, choices=[1, 2, 3, 4, 5], help="Download mode (required if not interactive).")
+    parser.add_argument("--global_tag_ids", help="Numeric image-feed tag IDs, comma separated.")
+    parser.add_argument("--global_tag_mode", choices=["and", "or"], default="and")
     parser.add_argument("--tags", help="Tag(s) for Mode 3 (comma-separated).")
     parser.add_argument("--disable_prompt_check", choices=['y', 'n'], default='n', help="Disable prompt check in Mode 1 (with filter_tags), Mode 3, and Mode 4 (y/n).")
     parser.add_argument("--username", help="Username(s) for Mode 1 (comma-separated).")
@@ -643,7 +645,7 @@ class CivitaiDownloader:
         else: return self.args.redownload # Use default (2) if not interactive and not explicitly 1
 
     def _get_mode_choice(self) -> Optional[str]:
-        if self.args.mode in [1, 2, 3, 4]: return str(self.args.mode)
+        if self.args.mode in [1, 2, 3, 4, 5]: return str(self.args.mode)
         elif self._is_interactive_mode():
             while True:
                 inp = input("Choose mode (1=user, 2=model ID, 3=tag search, 4=model version ID): ").strip()
@@ -3184,6 +3186,31 @@ class CivitaiDownloader:
             {"_scope_model": str(model_id), "_scope_versions": [v[0] for v in versions]}, parent_result_key, None
         )
 
+    async def _run_global_tag_download(self, target_dir, context):
+        from core.tag_search import tag_queries
+        queries = tag_queries(self.args.global_tag_ids, self.args.global_tag_mode)
+        params = {"sort": self.args.gallery_sort, "period": self.args.gallery_period,
+                  "type": "image", "withMeta": "true"}
+        level = self._gallery_browsing_level()
+        if level is not None:
+            params["browsingLevel"] = level
+        elif self.args.gallery_nsfw != "Account":
+            params["nsfw"] = self.args.gallery_nsfw
+        if self.args.gallery_base_models:
+            params["baseModels"] = self.args.gallery_base_models
+        if self.args.gallery_username:
+            params["username"] = self.args.gallery_username
+        if len(queries) == 1 and "," in queries[0] and self.args.gallery_sort == "Random":
+            raise ValueError("AND requires cursor pagination; select a non-random sort.")
+        total = 0
+        for query in queries:
+            if self.max_new_images and self._quota_count() >= self.max_new_images:
+                break
+            url = self._image_api_url(**dict(params, tags=query))
+            total += await self._run_model_version_gallery_download(
+                url, target_dir, {"_strict_version": True}, context, None)
+        return total
+
     async def _run_newest_model_download(self, model_id, target_dir, context, common_params):
         from core.version_strategy import publication_order
         data = await self._source_model_details(model_id)
@@ -3593,7 +3620,8 @@ class CivitaiDownloader:
             'username': 'Username_Search',
             'model': 'Model_ID_Search',
             'modelVersion': 'Model_Version_ID_Search',
-            'tag': 'Model_Tag_Search'
+            'tag': 'Model_Tag_Search',
+            'global': 'Tag_Search'
         }
 
         try:
@@ -3610,6 +3638,11 @@ class CivitaiDownloader:
             elif self.mode == '3':
                  id_type = 'tag'
                  identifiers_raw = self._get_tags()
+            elif self.mode == '5':
+                 from core.tag_search import tag_ids, tag_folder
+                 ids = tag_ids(self.args.global_tag_ids or "")
+                 id_type = 'global'
+                 identifiers_raw = [tag_folder(ids, self.args.global_tag_mode)]
             elif self.mode == '4':
                  id_type = 'modelVersion'
                  identifiers_raw = self._get_model_version_ids()
@@ -3790,7 +3823,12 @@ class CivitaiDownloader:
                 username_download_ctx: Dict[str, Dict[str, Any]] = {}  # {username: {target_dir, mode_info, result_key}}
 
                 for idt, ident in identifiers_to_process:
-                     result_key = f"{idt}:{ident}"; valid, reason = await self._validate_identifier_basic(ident, idt)
+                     result_key = f"{idt}:{ident}"
+                     if idt == 'global':
+                         target_dir = os.path.join(option_folder, ident)
+                         tasks.append(self._run_global_tag_download(target_dir, result_key))
+                         continue
+                     valid, reason = await self._validate_identifier_basic(ident, idt)
                      if not valid: self.run_results[result_key].update({'status':'Failed (Validation)', 'reason': reason}); continue
                      target_dir, url, mode_info = "", "", None
                      if idt == 'username':
@@ -3917,6 +3955,7 @@ class CivitaiDownloader:
                  '2': option_folder_map['model'],
                  '3': option_folder_map['tag'],
                  '4': option_folder_map['modelVersion'],
+                 '5': option_folder_map['global'],
              }
              final_option_folder = os.path.join(self.output_dir, mode_folder_map[self.mode]) if self.mode in mode_folder_map else ""
 

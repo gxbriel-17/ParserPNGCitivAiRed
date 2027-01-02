@@ -137,6 +137,10 @@ class AppController(QObject):
         self._image_limit = str(self._settings.get("image_limit", "0"))
         self._sort = str(self._settings.get("sort", "Most Reactions"))
         self._period = str(self._settings.get("period", "AllTime"))
+        self._global_tags = str(self._settings.get("global_tags", ""))
+        self._global_tag_mode = str(self._settings.get("global_tag_mode", "and"))
+        if self._global_tag_mode not in ("and", "or"):
+            self._global_tag_mode = "and"
         self._version_distribution = VERSION_DIST_LABELS.get(
             str(self._settings.get("version_distribution", "combined")),
             "Общая галерея",
@@ -441,6 +445,26 @@ class AppController(QObject):
     def period(self, val: str) -> None:
         if self._period != val:
             self._period = val
+            self.settingsChanged.emit()
+
+    @Property(str, notify=settingsChanged)
+    def globalTags(self):
+        return self._global_tags
+
+    @globalTags.setter
+    def globalTags(self, value):
+        if self._global_tags != value:
+            self._global_tags = value
+            self.settingsChanged.emit()
+
+    @Property(str, notify=settingsChanged)
+    def globalTagMode(self):
+        return self._global_tag_mode
+
+    @globalTagMode.setter
+    def globalTagMode(self, value):
+        if value in ("and", "or") and self._global_tag_mode != value:
+            self._global_tag_mode = value
             self.settingsChanged.emit()
 
     @Property(str, notify=settingsChanged)
@@ -1032,6 +1056,8 @@ class AppController(QObject):
             "sort": self._sort,
             "period": self._period,
             "version_distribution": VERSION_DIST_VALUES.get(self._version_distribution, "combined"),
+            "global_tags": self._global_tags,
+            "global_tag_mode": self._global_tag_mode,
             "verify_existing_posts": self._verify_existing_posts,
             "base_models": self._base_models.strip(),
             "username": self._username.strip(),
@@ -1239,6 +1265,37 @@ class AppController(QObject):
         self._stdout_buf = ""
         self._process = proc
         proc.start(program, args)
+
+    @Slot()
+    def startGlobalTagSearch(self):
+        if self._running:
+            return
+        from core.tag_search import tag_ids
+        try:
+            ids = tag_ids(self._global_tags)
+            # The model URL is only used to construct the shared filter policy.
+            job = self._build_job(override_url="https://civitai.com/models/1")
+            args = build_downloader_args(job, folder_name="tags")
+            args[args.index("--mode") + 1] = "5"
+            for option in ("--model_id", "--source_model_id", "--source_url", "--folder_name"):
+                if option in args:
+                    i = args.index(option)
+                    del args[i:i+2]
+            args = [a for a in args if a not in ("--balanced_versions", "--newest_versions")]
+            args += ["--global_tag_ids", ",".join(ids), "--global_tag_mode", self._global_tag_mode]
+            if job.filter_policy.skip_prompt_blacklist:
+                flat_path = self._settings_path.parent / "prompt_blocklist_active.json"
+                self.promptModel._persist()
+                args += ["--prompt_blocklist_file", str(flat_path)]
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+            self.toastRequested.emit(str(exc), "error")
+            return
+        self.saveSettings()
+        self._pending_zip_args = None
+        self._reset_run_metrics("Поиск по тегам", ", ".join(ids), bool(job.image_limit), float(job.image_limit or 100))
+        self._run_mode = "single"
+        self._current_run_meta = {"modelName": "Теги " + ", ".join(ids), "targetUrl": "", "recoveryStatus": "Поиск по тегам"}
+        self._start_qprocess(sys.executable, ["-u", str(DOWNLOADER), *args])
 
     @Slot()
     def startDownload(self) -> None:

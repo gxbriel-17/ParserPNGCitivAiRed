@@ -805,3 +805,42 @@ class NewestVersionIntegrationTests(unittest.TestCase):
                 dl.db_conn.close()
         with tempfile.TemporaryDirectory() as directory:
             asyncio.run(run(directory))
+
+class GlobalTagIntegrationTests(unittest.TestCase):
+    def test_or_queries_share_quota_and_deduplicate(self):
+        async def run(directory):
+            dl = make_downloader(directory, mode=5, global_tag_ids="2,3", global_tag_mode="or",
+                                 max_new_images=3, separate_carousel_quota=True)
+            dl.api_limiter = ApiRateLimiter(interval=0)
+            dl.run_results["global:test"] = {
+                "success_count": 0, "skipped_count": 0, "no_meta_count": 0,
+                "api_items": 0, "status": "Pending", "reason": None, "sub_details": {},
+            }
+            seen = []
+            def handler(url, _):
+                tag = parse_qs(urlparse(url).query)["tags"][0]
+                seen.append(tag)
+                ids = [101, 102] if tag == "2" else [102, 103, 104]
+                return FakeResponse(200, json_data={"items": [
+                    {"id": i, "type": "image", "browsingLevel": 1,
+                     "url": f"https://image.civitai.com/{i}.png"} for i in ids
+                ], "metadata": {}})
+            api = FakeApiClient(handler)
+            downloads = FakeDownloadClient(PNG)
+            class HybridClient:
+                is_closed = False
+                async def get(self, url, **kwargs):
+                    return await api.get(url, **kwargs)
+                def stream(self, method, url, **kwargs):
+                    return downloads.stream(method, url, **kwargs)
+            dl._client = HybridClient()
+            try:
+                target = os.path.join(directory, "tags")
+                await dl._run_global_tag_download(target, "global:test")
+                self.assertEqual(seen, ["2", "3"])
+                self.assertEqual(dl._quota_count(), 3)
+                self.assertEqual(len(list(Path(target).rglob("*.png"))), 3)
+            finally:
+                dl.db_conn.close()
+        with tempfile.TemporaryDirectory() as directory:
+            asyncio.run(run(directory))
