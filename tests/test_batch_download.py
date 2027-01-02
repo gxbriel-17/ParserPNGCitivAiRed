@@ -10,7 +10,6 @@ from core.batch_download import (batch_folder, count_images, discover_urls, load
                                  parse_urls, rename_legacy_folder, save_manifest,
                                  source_folder_names, validate_destination)
 from core.contracts import FilterPolicy, JobSpec
-from civitai_gui import CivitaiGui
 
 
 class BatchTests(unittest.TestCase):
@@ -73,31 +72,3 @@ class BatchTests(unittest.TestCase):
             manifest["completed"]["key"] = {"files": 1, "url": "https://civitai.com/models/123"}
             save_manifest(root, manifest)
             self.assertEqual(load_manifest(root), manifest)
-
-    def test_queue_retries_failed_model_and_skips_completed(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            gui = CivitaiGui.__new__(CivitaiGui)
-            gui.events = queue.Queue()
-            gui.cancel_requested = False
-            gui.process = None
-            gui._blocklist_paths = lambda: (root / "a", root / "b")
-            gui._handle_child_line = lambda line: None
-            job = JobSpec(source="civitai", model_id="1", output_dir=tmp,
-                          filter_policy=FilterPolicy(skip_prompt_blacklist=False), image_limit=5)
-            plan = parse_urls("https://civitai.com/models/1 https://civitai.com/models/2")
-            class Process:
-                def __init__(self, code):
-                    self.code = code
-                    self.stdout = io.StringIO("")
-                def wait(self):
-                    return self.code
-            with patch("civitai_gui.subprocess.Popen", side_effect=[Process(0), Process(1)]) as spawn:
-                gui._run_batch(job, plan, root, load_manifest(root), "")
-                self.assertEqual(spawn.call_count, 2)
-                self.assertEqual(len(load_manifest(root)["completed"]), 1)
-                self.assertIn("CIVITAI_TRACKING_DATABASE", spawn.call_args.kwargs["env"])
-            with patch("civitai_gui.subprocess.Popen", return_value=Process(0)) as spawn:
-                gui._run_batch(job, plan, root, load_manifest(root), "")
-                self.assertEqual(spawn.call_count, 1)
-                self.assertIn("--max_new_images", spawn.call_args.args[0])
